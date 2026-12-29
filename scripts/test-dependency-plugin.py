@@ -27,7 +27,7 @@ let package = Package(
         name: "Feature",
         dependencies: [.product(name: "AppleViewModel", package: "AppleViewModel")],
         plugins: PLUGINS
-    )]
+    ), .target(name: "Other")]
 )
 """.replace("REPO_PATH", json.dumps(str(repo)))
 
@@ -71,6 +71,10 @@ final class LintHost: ViewModel {
 @MainActor let direct = A()
 @MainActor let parameterized = ViewModelSpecWithArg<A, Int>(builder: { _ in A() })
 """)
+
+    other = fixture / "Sources" / "Other"
+    other.mkdir()
+    (other / "Other.swift").write_text("public struct Other {}\n")
 
     set_plugin(False)
     disabled = build("disabled")
@@ -127,6 +131,45 @@ final class LintHost: ViewModel {
     restored = build("lint-config-removed", replan=True)
     for rule in rules:
         assert f"AppleViewModel [{rule}]" in restored
+
+    # The command plugin rewrites what is safe and reports the rest.
+    def fix(label, *arguments):
+        result = subprocess.run(
+            ["swift", "package", "--package-path", str(fixture), "--allow-writing-to-package-directory",
+             "apple-view-model-fix", *arguments], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (logs / f"{label}.log").write_text(result.stdout)
+        assert result.returncode == 0, result.stdout
+        print(f"Passed: {label}", flush=True)
+        return result.stdout
+
+    # A source can be a link to a file outside of the target. It stays one.
+    linked = fixture / "Linked.swift"
+    linked.write_text("""import AppleViewModel
+final class LinkedHost: ViewModel {
+    lazy var shared = viewModelBinding.read(aSpec)
+    lazy var linked = viewModelBinding.read(aSpec)
+}
+""")
+    (sources / "Linked.swift").symlink_to(linked)
+    # The other target is not selected, but prevents a fix.
+    (other / "Other.swift").write_text("""import Feature
+@MainActor func replace(_ shared: A, in host: LinkedHost) { host.shared = shared }
+""")
+    output = fix("lint-fix-target", "--target", "Feature")
+    usage = (sources / "Usage.swift").read_text()
+    assert "    var cached: A { viewModelBinding.read(aSpec) }" in usage
+    assert 'ViewModelSpec<A>(key: "unkeyedForever", aliveForever: true)' in usage
+    assert "AppleViewModel [unmanaged-construction]" in output
+    assert (sources / "Linked.swift").is_symlink()
+    assert "    var linked: A { viewModelBinding.read(aSpec) }" in linked.read_text()
+    assert "Linked.swift:3:23: warning: AppleViewModel [cached-view-model]" in output
+    (other / "Other.swift").write_text("public struct Other {}\n")
+    linked.unlink()
+    (sources / "Linked.swift").unlink()
+    assert "AppleViewModel [cached-view-model]" not in fix("lint-fix")
+    fixed = build("lint-fixed")
+    for rule in ["cached-view-model", "alive-forever-key"]:
+        assert f"AppleViewModel [{rule}]" not in fixed
 
     # Restoring and then deleting the entire file must also invalidate the scan.
     cycle_file.write_text(cycle_source)
