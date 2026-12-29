@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 Aligns refresh timing, listeners, construction failures, pausing, and the usage
 lint with Flutter `view_model` 1.5.0.
 
