@@ -88,7 +88,7 @@ final class CachedViewModelHost<VM: ViewModel>: ObservableObject {
         }
 
         let previousBinding = bindingStorage
-        let nextBinding = HostedViewModelBinding()
+        let nextBinding = SwiftUIViewModelBinding()
         bindingStorage = nextBinding
         self.shareKey = shareKey
         self.tag = tag
@@ -102,7 +102,7 @@ final class CachedViewModelHost<VM: ViewModel>: ObservableObject {
     }
 
     init(shareKey: AnyHashable?, tag: AnyHashable?) {
-        let b = HostedViewModelBinding()
+        let b = SwiftUIViewModelBinding()
         self.bindingStorage = b
         self.shareKey = shareKey
         self.tag = tag

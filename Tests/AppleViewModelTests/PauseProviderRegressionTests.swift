@@ -191,6 +191,187 @@ final class PauseProviderRegressionTests: XCTestCase {
         XCTAssertEqual(secondRefreshes, 2)
     }
 
+    func test_pauseAndResumeTakeEffectBeforeTheyReturn() {
+        let provider = BasePauseProvider()
+        let binding = HostedViewModelBinding()
+        defer {
+            binding.dispose()
+            provider.dispose()
+        }
+        var refreshes = 0
+        binding.refresh = { refreshes += 1 }
+        binding.addPauseProvider(provider)
+        let viewModel = binding.watch(ViewModelSpec<CounterViewModel> { CounterViewModel() })
+
+        provider.pause()
+        XCTAssertTrue(binding.isPaused)
+        viewModel.increment()
+        XCTAssertEqual(refreshes, 0)
+
+        // An app can be suspended or shown right after this returns.
+        provider.resume()
+        XCTAssertFalse(binding.isPaused)
+        XCTAssertEqual(refreshes, 1)
+
+        // A pause without changes has nothing to catch up on.
+        provider.pause()
+        provider.resume()
+        XCTAssertEqual(refreshes, 1)
+    }
+
+    func test_providerPausesOnlyBindingsThatStillUseIt() {
+        let provider = BasePauseProvider()
+        let kept = ViewModelBinding()
+        let removed = ViewModelBinding()
+        let closed = ViewModelBinding()
+        defer {
+            kept.dispose()
+            removed.dispose()
+            closed.dispose()
+            provider.dispose()
+        }
+        for binding in [kept, removed, closed] { binding.addPauseProvider(provider) }
+        kept.addPauseProvider(provider)
+        removed.removePauseProvider(provider)
+        closed.dispose()
+
+        provider.pause()
+
+        XCTAssertEqual([kept, removed, closed].map(\.isPaused), [true, false, false])
+        // Adding it again starts with the next change, as for any other provider.
+        removed.addPauseProvider(provider)
+        XCTAssertFalse(removed.isPaused)
+        provider.pause()
+        XCTAssertTrue(removed.isPaused)
+
+        // A disposed provider says nothing more, also to a binding that adds it now.
+        provider.dispose()
+        provider.resume()
+        XCTAssertTrue(kept.isPaused)
+        let late = ViewModelBinding()
+        defer { late.dispose() }
+        late.addPauseProvider(provider)
+        provider.pause()
+        XCTAssertFalse(late.isPaused)
+    }
+
+    func test_recycleRefreshesAPausedBindingAtOnce() {
+        let provider = BasePauseProvider()
+        let owner = ViewModelBinding()
+        let binding = HostedViewModelBinding()
+        defer {
+            binding.dispose()
+            owner.dispose()
+            provider.dispose()
+        }
+        var refreshes = 0
+        binding.refresh = { refreshes += 1 }
+        binding.addPauseProvider(provider)
+        let spec = ViewModelSpec<CounterViewModel>(key: "recycled-while-paused") { CounterViewModel() }
+        let viewModel = binding.watch(spec)
+        provider.pause()
+
+        // It still shows the ViewModel that is disposed now.
+        owner.recycle(viewModel)
+        XCTAssertEqual(refreshes, 1)
+
+        provider.resume()
+        XCTAssertEqual(refreshes, 1, "Nothing was missed")
+    }
+
+    func test_bindingCanStartPaused() {
+        final class HiddenBinding: ViewModelBinding {
+            let visibility = BasePauseProvider()
+            private(set) var pausedInHooks: [Bool] = []
+            private(set) var updates = 0
+            override func makePauseController() -> PauseAwareController {
+                let controller = super.makePauseController()
+                controller.addProvider(visibility)
+                visibility.pause()
+                return controller
+            }
+            override func onPause() {
+                super.onPause()
+                pausedInHooks.append(isPaused)
+            }
+            override func onResume() {
+                super.onResume()
+                pausedInHooks.append(isPaused)
+            }
+            override func onUpdate() {
+                super.onUpdate()
+                updates += 1
+            }
+        }
+        let binding = HiddenBinding()
+        defer {
+            binding.dispose()
+            binding.visibility.dispose()
+        }
+        let viewModel = binding.watch(ViewModelSpec<CounterViewModel> { CounterViewModel() })
+
+        viewModel.increment()
+        XCTAssertTrue(binding.isPaused)
+        XCTAssertEqual(binding.updates, 0)
+
+        binding.visibility.resume()
+        XCTAssertEqual(binding.updates, 1)
+        XCTAssertEqual(binding.pausedInHooks, [true, false])
+    }
+
+    func test_resumingWhileBindingsPauseLeavesAllOfThemResumed() {
+        final class ResumingBinding: ViewModelBinding {
+            let provider: BasePauseProvider
+            init(provider: BasePauseProvider) {
+                self.provider = provider
+                super.init()
+                addPauseProvider(provider)
+            }
+            override func onPause() {
+                super.onPause()
+                provider.resume()
+            }
+        }
+        let provider = BasePauseProvider()
+        let resuming = ResumingBinding(provider: provider)
+        let other = ViewModelBinding()
+        defer {
+            resuming.dispose()
+            other.dispose()
+            provider.dispose()
+        }
+        other.addPauseProvider(provider)
+
+        provider.pause()
+
+        XCTAssertFalse(resuming.isPaused)
+        XCTAssertFalse(other.isPaused)
+    }
+
+    func test_streamsOfAProviderReportItsChanges() async {
+        let provider = BasePauseProvider()
+        let received = expectation(description: "Both changes arrive")
+        received.expectedFulfillmentCount = 2
+        let stream = provider.pauseStateChanges
+        var values: [Bool] = []
+        let consumer = Task { @MainActor in
+            for await value in stream {
+                values.append(value)
+                received.fulfill()
+            }
+        }
+        defer {
+            consumer.cancel()
+            provider.dispose()
+        }
+
+        provider.pause()
+        provider.resume()
+        await fulfillment(of: [received], timeout: 2)
+
+        XCTAssertEqual(values, [true, false])
+    }
+
     func test_newStreamFromDisposedProviderFinishesImmediately() async {
         let provider = BasePauseProvider()
         provider.dispose()

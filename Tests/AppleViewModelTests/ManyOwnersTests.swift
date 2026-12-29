@@ -80,6 +80,27 @@ final class ManyOwnersTests: XCTestCase {
         XCTAssertLessThan(bound + released, .seconds(5), "bind \(bound), release \(released)")
     }
 
+    func test_recyclingAndReleasingAWatchedViewModelTakesLinearTime() {
+        let spec = chain(1)
+        let cells = (0..<8000).map { _ in ViewModelBinding() }
+        defer { cells.forEach { $0.dispose() } }
+        for cell in cells { cell.watch(spec) }
+
+        let clock = ContinuousClock()
+        let recycled = clock.measure { cells[0].recycle(cells[0].read(spec)) }
+        XCTAssertEqual(log.disposed, ["level0"])
+        for cell in cells { cell.watch(spec) }
+        // Unmount in the order a list unmounts its cells.
+        let released = clock.measure {
+            for cell in cells { cell.dispose() }
+        }
+
+        XCTAssertEqual(log.disposed, ["level0", "level0"])
+        // Searching the listeners of every other cell took about 18 seconds here,
+        // and finding each one directly takes well under 0.1.
+        XCTAssertLessThan(recycled + released, .seconds(3), "recycle \(recycled), release \(released)")
+    }
+
     func test_releasingOwnersFromTheMiddleKeepsTheRemainingPropagation() throws {
         let owners = 200
         let spec = chain(3)

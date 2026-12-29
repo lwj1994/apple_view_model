@@ -6,18 +6,14 @@ import UIKit
 
 #if os(watchOS) || canImport(UIKit)
 
-/// Pause provider driven by app foreground / background transitions.
+/// Pause provider driven by app visibility: it pauses when the app enters the
+/// background and resumes when the app is about to be visible again.
 ///
-/// On UIKit platforms, subscribes to the scene notifications:
-/// - `UIScene.willDeactivateNotification` → pause,
-/// - `UIScene.didActivateNotification` → resume.
+/// An app that is only inactive is still visible, for example under a system alert,
+/// and keeps updating. An app with several scenes pauses when the last one leaves
+/// the foreground.
 ///
-/// On watchOS, subscribes to the WatchKit extension notifications:
-/// - `WKExtension.applicationWillResignActiveNotification` → pause,
-/// - `WKExtension.applicationDidBecomeActiveNotification` → resume.
-///
-/// Mirrors the Dart `AppPauseProvider`, which listens to
-/// `AppLifecycleState.hidden` / `.resumed` instead.
+/// Mirrors the Dart `AppPauseProvider`.
 @MainActor
 public final class AppPauseProvider: BasePauseProvider {
     // Mutated on MainActor; deinit is the only nonisolated reader, once this
@@ -27,35 +23,31 @@ public final class AppPauseProvider: BasePauseProvider {
 
     public override init() {
         super.init()
-        let center = NotificationCenter.default
-
 #if os(watchOS)
-        let willDeactivateNotification = WKExtension.applicationWillResignActiveNotification
-        let didActivateNotification = WKExtension.applicationDidBecomeActiveNotification
+        observe(WKExtension.applicationDidEnterBackgroundNotification) { $0.pause() }
+        observe(WKExtension.applicationWillEnterForegroundNotification) { $0.resume() }
 #else
-        let willDeactivateNotification = UIScene.willDeactivateNotification
-        let didActivateNotification = UIScene.didActivateNotification
+        observe(UIApplication.didEnterBackgroundNotification) { $0.pause() }
+        observe(UIApplication.willEnterForegroundNotification) { $0.resume() }
 #endif
+    }
 
-        let deactivated = center.addObserver(
-            forName: willDeactivateNotification,
+    /// Handles `name` before the poster continues: the system can suspend an app
+    /// right after it enters the background, and a host has to refresh before it
+    /// is shown again.
+    private func observe(
+        _ name: Notification.Name,
+        _ handle: @escaping @MainActor @Sendable (AppPauseProvider) -> Void
+    ) {
+        observers.append(NotificationCenter.default.addObserver(
+            forName: name,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pause()
+            MainActor.assumeIsolated {
+                if let self { handle(self) }
             }
-        }
-        let activated = center.addObserver(
-            forName: didActivateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.resume()
-            }
-        }
-        observers = [deactivated, activated]
+        })
     }
 
     public override func dispose() {

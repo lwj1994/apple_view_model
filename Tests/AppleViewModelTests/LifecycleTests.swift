@@ -56,6 +56,87 @@ final class LifecycleTests: XCTestCase {
         )
     }
 
+    /// Counts `onCreate` calls and runs `hook` for each of them.
+    private final class CreationObserver: ViewModelLifecycle {
+        var hook: () -> Void = {}
+        private(set) var calls = 0
+
+        func onCreate(_ viewModel: ViewModel, arg: InstanceArg) {
+            calls += 1
+            hook()
+        }
+    }
+
+    private func createOneViewModel() {
+        let binding = ViewModelBinding()
+        binding.read(ViewModelSpec<CounterViewModel> { CounterViewModel() })
+        binding.dispose()
+    }
+
+    func test_observerCanAddAndRemoveObserversWhileItIsCalled() {
+        let first = CreationObserver()
+        let removed = CreationObserver()
+        let last = CreationObserver()
+        let added = CreationObserver()
+        let removeFirst = ViewModel.addLifecycle(first)
+        let removeSecond = ViewModel.addLifecycle(removed)
+        ViewModel.addLifecycle(last)
+        first.hook = {
+            removeFirst()
+            removeSecond()
+            ViewModel.addLifecycle(added)
+        }
+
+        createOneViewModel()
+        XCTAssertEqual([first, removed, last, added].map(\.calls), [1, 0, 1, 0])
+
+        createOneViewModel()
+        XCTAssertEqual([first, removed, last, added].map(\.calls), [1, 0, 2, 1])
+    }
+
+    func test_removerOfAnObserverRemovesOnlyItsOwnRegistration() {
+        let observer = CreationObserver()
+        let remove = ViewModel.addLifecycle(observer)
+        ViewModel.addLifecycle(observer)
+        ViewModel.addLifecycle(observer)
+
+        remove()
+        remove()
+        createOneViewModel()
+        XCTAssertEqual(observer.calls, 2)
+
+        // Naming the observer removes every registration of it.
+        ViewModel.removeLifecycle(observer)
+        createOneViewModel()
+        XCTAssertEqual(observer.calls, 2)
+    }
+
+    func test_objectThatABuilderReturnsForTwoKeysIsDisposedOnce() {
+        final class SharedViewModel: ViewModel {
+            private(set) var disposals = 0
+            override func dispose() { disposals += 1 }
+        }
+        var object: SharedViewModel?
+        let spec = ViewModelSpecWithArg<SharedViewModel, Int>(
+            builder: { _ in
+                let shared = object ?? SharedViewModel()
+                object = shared
+                return shared
+            },
+            key: { AnyHashable($0) }
+        )
+        let first = ViewModelBinding()
+        let second = ViewModelBinding()
+        let shared = first.read(spec(1))
+        XCTAssertTrue(second.read(spec(2)) === shared)
+
+        first.dispose()
+        XCTAssertTrue(shared.isDisposed)
+        second.dispose()
+
+        XCTAssertEqual(shared.disposals, 1)
+    }
+
     func test_shared_instance_counts_bind_and_unbind_per_binding() {
         let spec = ViewModelSpec<CounterViewModel>(key: "shared-lc") { CounterViewModel() }
         let b1 = ViewModelBinding()

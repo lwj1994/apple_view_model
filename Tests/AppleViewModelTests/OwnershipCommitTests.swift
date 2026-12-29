@@ -573,6 +573,29 @@ final class OwnershipCommitTests: XCTestCase {
         }
     }
 
+    func test_batchFailsWhenAHookReleasesAMemberThatWasAlreadyAcquired() throws {
+        for recycles in [false, true] {
+            let keeper = OwnershipBinding()
+            let joining = OwnershipBinding()
+            defer { keeper.dispose(); joining.dispose() }
+            let tag = "acquired-\(recycles)"
+            // Newest first: b is acquired before the hook of a releases it.
+            let bSpec = spec("newer-\(recycles)", tag: tag)
+            let aSpec = spec("older-\(recycles)", tag: tag, bound: { _, id in
+                guard id == joining.id else { return }
+                let b = try keeper.readThrowing(bSpec)
+                if recycles { keeper.recycle(b) } else { joining.unbind(b) }
+            })
+            let a = try keeper.readThrowing(aSpec)
+            let b = try keeper.readThrowing(bSpec)
+
+            XCTAssertThrowsError(try joining.readCachesByTagThrowing(tag) as [OwnershipNode])
+
+            XCTAssertEqual(a.refHandler.owners.map(\.id), [keeper.id])
+            XCTAssertEqual(b.isDisposed, recycles)
+        }
+    }
+
     func test_failedBatchPreservesReentrantReplacementRegistration() throws {
         let keeper = OwnershipBinding()
         let joining = OwnershipBinding()

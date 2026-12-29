@@ -67,7 +67,7 @@ public final class ViewModelHost<VM: ViewModel>: ObservableObject {
         let nextKey = factory.key()
         if configuredKey != nextKey {
             let previousBinding = bindingStorage
-            let nextBinding = HostedViewModelBinding()
+            let nextBinding = SwiftUIViewModelBinding()
             bindingStorage = nextBinding
             configuredKey = nextKey
             self.factory = factory
@@ -85,7 +85,7 @@ public final class ViewModelHost<VM: ViewModel>: ObservableObject {
     }
 
     init(factory: any ViewModelFactory<VM>, listen: Bool) {
-        let b = HostedViewModelBinding()
+        let b = SwiftUIViewModelBinding()
         self.bindingStorage = b
         self.factory = factory
         self.configuredKey = factory.key()

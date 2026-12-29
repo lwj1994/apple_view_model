@@ -4,7 +4,7 @@ import Foundation
 /// "cache miss", "used after dispose", or "invalid argument".
 ///
 /// Corresponds to the Dart package's `ViewModelError`.
-public struct ViewModelError: Error, CustomStringConvertible, Sendable {
+public struct ViewModelError: LocalizedError, CustomStringConvertible, Sendable {
     public let message: String
 
     public init(_ message: String) {
@@ -14,6 +14,9 @@ public struct ViewModelError: Error, CustomStringConvertible, Sendable {
     public var description: String {
         "ViewModel error: \(message)"
     }
+
+    /// Without this, `localizedDescription` would not contain the message.
+    public var errorDescription: String? { description }
 }
 
 /// Error category passed to `ViewModelConfig.onError`.

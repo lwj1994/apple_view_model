@@ -192,6 +192,11 @@ final class ThrowingResolutionTests: XCTestCase {
         )
     }
 
+    func test_localizedDescriptionOfAViewModelErrorKeepsItsMessage() {
+        let error: Error = ViewModelError("the message")
+        XCTAssertEqual(error.localizedDescription, "ViewModel error: the message")
+    }
+
     func test_failedParentBuilderRollsBackItsManagedChild() {
         let binding = ViewModelBinding()
         defer { binding.dispose() }
@@ -213,16 +218,22 @@ final class ThrowingResolutionTests: XCTestCase {
     func test_constructionCycleIsRecoverableAndRegistryRemainsUsable() {
         let binding = ViewModelBinding()
         defer { binding.dispose() }
-        var recursiveSpec: ViewModelSpec<RecursiveResolutionViewModel>!
-        recursiveSpec = ViewModelSpec<RecursiveResolutionViewModel>(
-            key: "recursive",
-            throwingBuilder: {
-                try RecursiveResolutionViewModel(spec: recursiveSpec)
-            }
-        )
+        for key in ["recursive", nil] {
+            var recursiveSpec: ViewModelSpec<RecursiveResolutionViewModel>!
+            recursiveSpec = ViewModelSpec<RecursiveResolutionViewModel>(
+                key: key,
+                throwingBuilder: {
+                    try RecursiveResolutionViewModel(spec: recursiveSpec)
+                }
+            )
 
-        XCTAssertThrowsError(try binding.readThrowing(recursiveSpec)) { error in
-            XCTAssertTrue(String(describing: error).contains("Circular ViewModel construction"))
+            XCTAssertThrowsError(try binding.readThrowing(recursiveSpec)) { error in
+                let step = "RecursiveResolutionViewModel(\(key ?? "unkeyed"))"
+                XCTAssertTrue(
+                    String(describing: error).contains("Circular ViewModel construction detected: \(step) -> \(step)."),
+                    "\(error)"
+                )
+            }
         }
 
         let healthySpec = ViewModelSpec<RecoverableResolutionViewModel>(

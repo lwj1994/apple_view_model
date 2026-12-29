@@ -8,11 +8,19 @@ import XCTest
 @MainActor
 private final class RenderRecorder {
     var values: [Int] = []
+    /// Whether SwiftUI animated the update to a value, in order.
+    var animated: [Bool] = []
     var binding: HostedViewModelBinding?
 
     func text(_ value: Int) -> Text {
         values.append(value)
         return Text("\(value)")
+    }
+
+    func animatedText(_ value: Int) -> some View {
+        text(value)
+            .offset(x: CGFloat(value))
+            .transaction { self.animated.append($0.animation != nil) }
     }
 }
 
@@ -46,6 +54,28 @@ private struct ReadProbe: View {
         recorder.binding = $vm
         return recorder.text(vm.count)
     }
+}
+
+@MainActor private let newsSpec = ViewModelSpec<CounterViewModel>(key: "render-news") { CounterViewModel() }
+@MainActor private let bannerSpec = ViewModelSpec<BannerViewModel>(key: "render-banner") { BannerViewModel() }
+
+/// Shows news with an animation.
+@MainActor
+private final class BannerViewModel: CounterViewModel {
+    override init() {
+        super.init()
+        viewModelBinding.listen(newsSpec) { [weak self] in
+            withAnimation(.linear(duration: 0.1)) { self?.increment() }
+        }
+    }
+}
+
+@MainActor
+private struct BannerProbe: View {
+    @WatchViewModel(bannerSpec) private var banner: BannerViewModel
+    let recorder: RenderRecorder
+
+    var body: some View { recorder.animatedText(banner.count) }
 }
 
 @MainActor
@@ -120,6 +150,32 @@ final class SwiftUIRenderingCoverageTests: XCTestCase {
         mount.unmount()
         try await mount.settle()
         XCTAssertTrue(vm.isDisposed)
+    }
+
+    func test_withAnimationInsideAListenerAnimatesTheViewsThatWatch() async throws {
+        let owner = ViewModelBinding()
+        defer { owner.dispose() }
+        owner.read(bannerSpec)
+        let watched = RenderRecorder()
+        let cached = RenderRecorder()
+        let mount = MountedCoverageView(VStack {
+            BannerProbe(recorder: watched)
+            CachedViewModelBuilder<BannerViewModel, _>(shareKey: "render-banner") {
+                cached.animatedText($0.count)
+            }
+        })
+        defer { mount.unmount() }
+        try await mount.settle()
+        watched.animated = []
+        cached.animated = []
+
+        owner.read(newsSpec).increment()
+        try await mount.settle()
+
+        XCTAssertEqual(watched.values.last, 1)
+        XCTAssertEqual(cached.values.last, 1)
+        XCTAssertEqual(watched.animated.first, true)
+        XCTAssertEqual(cached.animated.first, true)
     }
 
     func test_mountedSelectorsAndValueWatcherRenderOnlySelectedChanges() async throws {
@@ -197,7 +253,7 @@ final class SwiftUIRenderingCoverageTests: XCTestCase {
         _ = owner.read(ViewModelSpec<CounterViewModel>(key: "late") { CounterViewModel() })
         host.binding.installDependencyHooks(
             attaching: { _, _ in throw RenderingCoverageError.lookup },
-            attached: { _, _ in nil }, detached: { _, _ in nil }, updated: { _ in }
+            attached: { _, _ in nil }, detached: { _, _ in nil }
         )
         XCTAssertNil(host.viewModel)
         wait(for: [errors], timeout: 1)
@@ -229,6 +285,44 @@ final class SwiftUIRenderingCoverageTests: XCTestCase {
         next.increment()
         XCTAssertEqual(changes, 1)
         subscription.cancel()
+    }
+
+    func test_hostsAskForARenderWhileAListenerMakesItsChange() {
+        let owner = ViewModelBinding()
+        defer { owner.dispose() }
+        let specs = ["first", "second"].map { key in
+            ViewModelSpec<CounterViewModel>(key: AnyHashable(key)) { CounterViewModel() }
+        }
+        let counters = specs.map { owner.read($0) }
+        let watching = ViewModelHost(factory: specs[0], listen: true)
+        let cached = CachedViewModelHost<CounterViewModel>(shareKey: "first", tag: nil)
+        defer {
+            watching.binding.dispose()
+            cached.binding.dispose()
+        }
+        var isChanging = false
+        var askedInTime: [Bool] = []
+        let subscriptions = [
+            watching.objectWillChange.sink { askedInTime.append(isChanging) },
+            cached.objectWillChange.sink { askedInTime.append(isChanging) },
+        ]
+        defer { subscriptions.forEach { $0.cancel() } }
+        let news = owner.read(newsSpec)
+        news.listen {
+            isChanging = true
+            counters.forEach { $0.increment() }
+            isChanging = false
+        }
+
+        news.increment()
+        XCTAssertEqual(askedInTime, [true, true])
+
+        // A new key brings a new binding.
+        watching.update(factory: specs[1])
+        cached.update(shareKey: "second", tag: nil)
+        askedInTime = []
+        news.increment()
+        XCTAssertEqual(askedInTime, [true, true])
     }
 
     func test_valueWatcherRebindsGenerationAndUsesGlobalEquality() {

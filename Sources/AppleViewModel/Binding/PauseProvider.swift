@@ -20,11 +20,16 @@ public protocol ViewModelBindingPauseProvider: AnyObject {
 }
 
 /// Reference implementation that exposes an imperative `pause()` / `resume()`
-/// interface, internally broadcasting to every active subscriber via
-/// `AsyncStream.Continuation`.
+/// interface.
+///
+/// A binding is paused, or has refreshed, before the call returns. If a listener
+/// calls `resume()`, the refresh waits for the other listeners. Other consumers can
+/// follow `pauseStateChanges`.
 @MainActor
 open class BasePauseProvider: ViewModelBindingPauseProvider {
     private var continuations: [UUID: AsyncStream<Bool>.Continuation] = [:]
+    private var observers = ListenerList<(Bool) -> Void>()
+    private var isPaused = false
     private var disposed = false
 
     public init() {}
@@ -45,20 +50,30 @@ open class BasePauseProvider: ViewModelBindingPauseProvider {
         }
     }
 
-    public func pause() {
-        guard !disposed else { return }
-        for (_, c) in continuations { c.yield(true) }
+    /// Synchronous counterpart of `pauseStateChanges`. Returns a cancellation closure.
+    func observe(_ onChange: @escaping (Bool) -> Void) -> () -> Void {
+        let token = observers.add(onChange)
+        return { [weak self] in self?.observers.remove(token) }
     }
 
-    public func resume() {
+    public func pause() { publish(true) }
+
+    public func resume() { publish(false) }
+
+    private func publish(_ isPaused: Bool) {
         guard !disposed else { return }
-        for (_, c) in continuations { c.yield(false) }
+        self.isPaused = isPaused
+        for continuation in continuations.values { continuation.yield(isPaused) }
+        // An observer can pause or resume again. The ones after it then only see
+        // the latest state, instead of ending with an outdated one.
+        for token in observers.tokens { observers[token]?(self.isPaused) }
     }
 
     open func dispose() {
         guard !disposed else { return }
         disposed = true
-        for (_, c) in continuations { c.finish() }
+        observers.removeAll()
+        for continuation in continuations.values { continuation.finish() }
         continuations.removeAll()
     }
 }

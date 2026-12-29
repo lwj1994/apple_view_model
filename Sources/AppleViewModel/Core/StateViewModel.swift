@@ -20,14 +20,10 @@ open class StateViewModel<State>: ViewModel {
     public private(set) var previousState: State?
     public let initialState: State
 
-    private struct StateListenerEntry {
-        let id: UUID
-        let callback: (State, State) throws -> Void
-    }
-
     private let equalsFn: (State, State) -> Bool
-    private var stateListeners: [StateListenerEntry] = []
-    private var stateListenerIDs: Set<UUID> = []
+    private var stateListeners = ListenerList<(State, State) throws -> Void>()
+    public override var hasListeners: Bool { super.hasListeners || !stateListeners.isEmpty }
+
     // Two stacks form a FIFO queue. Removing the next ready event releases its
     // states after delivery, without retaining every event in a long cascade.
     private var pendingStateEvents: [(previous: State, current: State)] = []
@@ -77,17 +73,14 @@ open class StateViewModel<State>: ViewModel {
     func _listenStateTransition(
         onChanged: @escaping (State, State) throws -> Void
     ) -> () -> Void {
-        let id = UUID()
-        stateListeners.append(StateListenerEntry(
-            id: id,
-            callback: onChanged
-        ))
-        stateListenerIDs.insert(id)
-        return { [weak self] in
-            guard let self else { return }
-            self.stateListenerIDs.remove(id)
-            self.stateListeners.removeAll { $0.id == id }
-        }
+        let token = stateListeners.add(onChanged)
+        releaseResourcesIfBuildFails()
+        return { [weak self] in self?.stateListeners.remove(token) }
+    }
+
+    override func removeListeners() {
+        super.removeListeners()
+        stateListeners.removeAll()
     }
 
     /// Subscribe to the output of a selector. Equality resolution is local
@@ -143,7 +136,7 @@ open class StateViewModel<State>: ViewModel {
     /// The single mutation entry point. Emits notifications when the incoming
     /// state differs from the current one according to `equalsFn`.
     public func setState(_ newState: State) {
-        if isDisposed {
+        if isReleased {
             viewModelLog("\(type(of: self)): setState after Disposed")
             return
         }
@@ -153,29 +146,31 @@ open class StateViewModel<State>: ViewModel {
         state = newState
         pendingStateEvents.append((previous, newState))
         guard !isDispatchingStateEvents else { return }
-        isDispatchingStateEvents = true
-        defer {
-            isDispatchingStateEvents = false
-            pendingStateEvents.removeAll(keepingCapacity: true)
-            readyStateEvents.removeAll(keepingCapacity: true)
-        }
 
         // Reentrant setState changes the value immediately, but its event waits
         // until every remaining listener has received the current transition.
         // Reverse each incoming batch once, then pop ready events in O(1).
+        //
+        // Root refreshes run when the transaction ends, so the drain must already
+        // be closed by then: a state they set needs a drain of its own.
         runInViewModelUpdateTransaction {
+            isDispatchingStateEvents = true
+            defer {
+                isDispatchingStateEvents = false
+                pendingStateEvents.removeAll(keepingCapacity: true)
+                readyStateEvents.removeAll(keepingCapacity: true)
+            }
             while (!readyStateEvents.isEmpty || !pendingStateEvents.isEmpty), !isDisposed {
                 if readyStateEvents.isEmpty {
                     pendingStateEvents.reverse()
                     swap(&readyStateEvents, &pendingStateEvents)
                 }
                 let event = readyStateEvents.removeLast()
-                let snapshot = stateListeners
-                for entry in snapshot {
+                for token in stateListeners.tokens {
                     if isDisposed { break }
-                    guard stateListenerIDs.contains(entry.id) else { continue }
+                    guard let callback = stateListeners[token] else { continue }
                     do {
-                        try entry.callback(event.previous, event.current)
+                        try callback(event.previous, event.current)
                     } catch {
                         reportViewModelError(
                             error, type: .listener, context: "stateListener error")
@@ -189,7 +184,6 @@ open class StateViewModel<State>: ViewModel {
     open override func dispose() {
         pendingStateEvents.removeAll()
         readyStateEvents.removeAll()
-        stateListenerIDs.removeAll()
         stateListeners.removeAll()
         super.dispose()
     }

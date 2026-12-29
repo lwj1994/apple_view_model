@@ -21,7 +21,7 @@ import Combine
 open class ViewModel: InstanceLifeCycle, ObservableObject {
     // MARK: - Global configuration
 
-    private static var _lifecycles: [any ViewModelLifecycle] = []
+    private static var _lifecycles = ListenerList<any ViewModelLifecycle>()
     private static var _initialized = false
     private static var _isResetting = false
 
@@ -47,20 +47,31 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
         if _initialized || _isResetting { return }
         _initialized = true
         ViewModelGlobalConfig.set(config)
-        _lifecycles.append(contentsOf: lifecycles)
+        for lifecycle in lifecycles { addLifecycle(lifecycle) }
     }
 
-    /// Add a global lifecycle observer. Returns a disposer closure that removes it.
+    /// Add a global lifecycle observer. Returns a closure that removes this
+    /// registration; calling it again has no effect.
+    ///
+    /// An observer can add or remove observers while it is called. One added then
+    /// hears only later events, and one removed then hears nothing more.
     @discardableResult
     public static func addLifecycle(_ lifecycle: any ViewModelLifecycle) -> () -> Void {
-        _lifecycles.append(lifecycle)
-        return {
-            _lifecycles.removeAll { $0 === lifecycle }
+        let token = _lifecycles.add(lifecycle)
+        return { _lifecycles.remove(token) }
+    }
+
+    /// Removes every registration of `lifecycle`.
+    public static func removeLifecycle(_ lifecycle: any ViewModelLifecycle) {
+        for token in _lifecycles.tokens where _lifecycles[token] === lifecycle {
+            _lifecycles.remove(token)
         }
     }
 
-    public static func removeLifecycle(_ lifecycle: any ViewModelLifecycle) {
-        _lifecycles.removeAll { $0 === lifecycle }
+    private static func notifyLifecycles(_ notify: (any ViewModelLifecycle) -> Void) {
+        for token in _lifecycles.tokens {
+            if let lifecycle = _lifecycles[token] { notify(lifecycle) }
+        }
     }
 
     /// Completely resets the ViewModel runtime for test/process isolation.
@@ -154,24 +165,53 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     // MARK: - Per-instance state
 
     public internal(set) var instanceArg: InstanceArg = InstanceArg()
-    public private(set) var isDisposed: Bool = false
 
     public var tag: AnyHashable? { instanceArg.tag }
 
-    private struct ListenerEntry {
-        let id: UUID
-        let callback: () throws -> Void
-    }
-
-    private var listeners: [ListenerEntry] = []
-    // Tokens keep duplicate registrations independent while making delivery's
-    // liveness checks constant-time. The array preserves registration order.
-    private var listenerIDs: Set<UUID> = []
+    private var listeners = ListenerList<() throws -> Void>()
+    /// Whether anything listens to this ViewModel. SwiftUI's own subscriptions to
+    /// `objectWillChange` do not count.
     public var hasListeners: Bool { !listeners.isEmpty }
 
-    private let autoDispose = AutoDisposeController()
+    private let autoDispose = AutoDisposeController(ownedByViewModel: ())
     private var dependencyBinding: ViewModelDependencyBinding?
     private var taskScopeStorage: ViewModelTaskScope?
+
+    /// The builder run that created this ViewModel, and then the one that
+    /// returned it.
+    private var construction = ConstructionTransaction.active
+    private var isCleanedUp = false
+
+    /// The builder run that builds this ViewModel right now. If it fails, nothing
+    /// else releases what this ViewModel holds.
+    private var ownBuild: ConstructionTransaction? {
+        guard let construction, construction.isBuilding(self) else { return nil }
+        return construction
+    }
+
+    /// Whether the builder of this ViewModel threw. The rollback has then released
+    /// what the ViewModel registered, and nothing disposes it later.
+    private var hasFailedToBuild: Bool { construction?.hasFailedToBuild(self) == true }
+
+    /// Whether this ViewModel has been disposed, or its builder has thrown.
+    public var isDisposed: Bool { isCleanedUp || hasFailedToBuild }
+
+    /// Whether a call that uses this ViewModel comes too late.
+    ///
+    /// A later builder can return the object of a failed one again, for example
+    /// one that a service locator keeps. The object then belongs to that builder.
+    var isReleased: Bool {
+        guard !isCleanedUp, let failed = construction, failed.hasFailedToBuild(self) else { return isCleanedUp }
+        guard let running = failed.laterRun(building: self) else { return true }
+        construction = running
+        return false
+    }
+
+    #if DEBUG
+    /// The spec arguments this instance was built from, as far as they can be
+    /// compared. Emptied once a diagnostic has reported ignored ones.
+    var debugBuildArguments: [AnyHashable?]?
+    #endif
 
     /// Source-aware owner diagnostics for this ViewModel generation.
     @_spi(Internal) public let refHandler = ViewModelBindingHandler()
@@ -183,22 +223,27 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     /// Register explicit `listen` / `listenState` / `listenStateSelect` callbacks
     /// once during initialization for business reactions to a dependency.
     ///
-    /// Accessing this after disposal is a programmer error and traps. Task
-    /// cancellation is cooperative: a `taskScope` Task resumes after `await` even
-    /// though disposal cancelled it, so check `Task.isCancelled` or `isDisposed`
-    /// after every suspension point before touching dependencies.
+    /// Accessing this after disposal, or after the builder of this ViewModel threw,
+    /// is a programmer error and traps. Task cancellation is cooperative: a
+    /// `taskScope` Task resumes after `await` even though disposal cancelled it, so
+    /// check `Task.isCancelled` or `isDisposed` after every suspension point before
+    /// touching dependencies.
     open var viewModelBinding: ViewModelBinding {
         precondition(
-            !isDisposed,
+            !isReleased,
             "Cannot resolve dependencies from a disposed \(type(of: self)). "
                 + "In async code, check Task.isCancelled / isDisposed after each await."
         )
-        if let dependencyBinding { return dependencyBinding }
+        // The scope of a failed builder run is disposed.
+        if let dependencyBinding, !dependencyBinding.isDisposed { return dependencyBinding }
+        let ownBuild = ownBuild
         let created = ViewModelDependencyBinding(
             parent: self,
-            parentHandler: refHandler
+            parentHandler: refHandler,
+            isBeingBuilt: ownBuild != nil
         )
         dependencyBinding = created
+        releaseResourcesIfBuildFails()
         return created
     }
 
@@ -208,11 +253,26 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     /// generation. Active Tasks are cancelled during ViewModel disposal, and
     /// completed Tasks remove themselves from the scope automatically.
     public var taskScope: ViewModelTaskScope {
-        if let taskScopeStorage { return taskScopeStorage }
+        let isReleased = isReleased
+        if let taskScopeStorage, taskScopeStorage.isDisposed == isReleased {
+            return taskScopeStorage
+        }
         let created = ViewModelTaskScope()
-        if isDisposed { created.dispose() }
+        if isReleased { created.dispose() }
         taskScopeStorage = created
+        // A Task can retain its ViewModel, so deinit alone does not cancel it.
+        releaseResourcesIfBuildFails()
         return created
+    }
+
+    /// The `objectWillChange` of a type without `@Published` properties. Combine finds
+    /// it in a list of all such objects on every access, which takes longer the more
+    /// there are. That of another type is `nil`, because its properties can replace it.
+    private lazy var changePublisher = hasPublishedProperties ? nil : objectWillChange
+
+    private var hasPublishedProperties: Bool {
+        sequence(first: Mirror(reflecting: self), next: \.superclassMirror)
+            .contains { $0.children.contains { $0.value is any PublishedProperty } }
     }
 
     public init() {}
@@ -222,15 +282,13 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     /// Subscribe to change notifications. Returns a closure that cancels the subscription.
     @discardableResult
     public func listen(onChanged: @escaping () throws -> Void) -> () -> Void {
-        let id = UUID()
-        listeners.append(ListenerEntry(id: id, callback: onChanged))
-        listenerIDs.insert(id)
-        return { [weak self] in
-            guard let self else { return }
-            self.listenerIDs.remove(id)
-            self.listeners.removeAll { $0.id == id }
-        }
+        let token = listeners.add(onChanged)
+        releaseResourcesIfBuildFails()
+        return { [weak self] in self?.listeners.remove(token) }
     }
+
+    /// Callbacks can hold this ViewModel, so they are released with it.
+    func removeListeners() { listeners.removeAll() }
 
     /// Fan out a change notification to all subscribers.
     ///
@@ -239,18 +297,16 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     ///
     /// After the instance has been disposed this is a no-op (logged at debug level).
     public func notifyListeners() {
-        if isDisposed {
+        if isReleased {
             viewModelLog("\(type(of: self)): notifyListeners after Disposed")
             return
         }
         runInViewModelUpdateTransaction {
-            objectWillChange.send()
-            // Snapshot first so callbacks can add / remove listeners without breaking iteration.
-            let snapshot = listeners
-            for entry in snapshot {
-                guard listenerIDs.contains(entry.id) else { continue }
+            (changePublisher ?? objectWillChange).send()
+            for token in listeners.tokens {
+                guard let callback = listeners[token] else { continue }
                 do {
-                    try entry.callback()
+                    try callback()
                 } catch {
                     reportViewModelError(
                         error, type: .listener, context: "notifyListeners error")
@@ -273,9 +329,34 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     }
 
     /// Register a cleanup closure. All registered blocks run in registration order
-    /// during `onDispose`.
+    /// during `onDispose`. Dependencies can no longer be resolved then; cleanup that
+    /// needs one belongs in an `onDispose(_:)` override, before `super`.
+    ///
+    /// If this ViewModel is already disposed, `block` runs immediately. Async setup
+    /// that finishes after disposal can therefore still register the resource it
+    /// opened.
     public func addDispose(_ block: @escaping () -> Void) {
+        if isReleased { return block() }
         autoDispose.addDispose(block)
+        releaseResourcesIfBuildFails()
+    }
+
+    /// Keeps this ViewModel alive until its builder ends, so that cleanup can use it
+    /// even after an initializer threw.
+    func releaseResourcesIfBuildFails() {
+        ownBuild?.register {
+            // A nested builder can have returned it as well. It then lives on.
+            guard self.hasFailedToBuild else { return }
+            self.releaseResources()
+            self.removeListeners()
+        }
+    }
+
+    /// Cleanup runs while the dependencies that it uses still exist.
+    private func releaseResources() {
+        taskScopeStorage?.dispose()
+        autoDispose.dispose()
+        dependencyBinding?.dispose()
     }
 
     // MARK: - InstanceLifeCycle
@@ -284,38 +365,33 @@ open class ViewModel: InstanceLifeCycle, ObservableObject {
     /// `super` when overriding.
     open func onCreate(_ arg: InstanceArg) {
         instanceArg = arg
-        for lifecycle in Self._lifecycles {
-            lifecycle.onCreate(self, arg: arg)
-        }
+        construction = ConstructionTransaction.active
+        Self.notifyLifecycles { $0.onCreate(self, arg: arg) }
     }
 
     open func onBind(_ arg: InstanceArg, bindingId: String) {
-        for lifecycle in Self._lifecycles {
-            lifecycle.onBind(self, arg: arg, bindingId: bindingId)
-        }
+        Self.notifyLifecycles { $0.onBind(self, arg: arg, bindingId: bindingId) }
     }
 
     open func onUnbind(_ arg: InstanceArg, bindingId: String) {
-        for lifecycle in Self._lifecycles {
-            lifecycle.onUnbind(self, arg: arg, bindingId: bindingId)
-        }
+        Self.notifyLifecycles { $0.onUnbind(self, arg: arg, bindingId: bindingId) }
     }
 
     open func onDispose(_ arg: InstanceArg) {
-        isDisposed = true
-        taskScopeStorage?.dispose()
-        taskScopeStorage = nil
-        autoDispose.dispose()
-        dependencyBinding?.dispose()
+        // A builder can return one object for several keys, which then have a
+        // handle each.
+        guard !isCleanedUp else { return }
+        isCleanedUp = true
+        releaseResources()
         refHandler.dispose()
         dispose()
-        for lifecycle in Self._lifecycles {
-            lifecycle.onDispose(self, arg: arg)
-        }
-        listenerIDs.removeAll()
-        listeners.removeAll()
+        Self.notifyLifecycles { $0.onDispose(self, arg: arg) }
+        removeListeners()
     }
 
     /// Subclass hook for custom teardown. No `super` call needed; the base does nothing.
     open func dispose() {}
 }
+
+private protocol PublishedProperty {}
+extension Published: PublishedProperty {}

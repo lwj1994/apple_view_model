@@ -75,18 +75,12 @@ final class AutoDisposeInstanceController {
                 }
                 result.append(try handle.requireInstance())
             }
+            // A lifecycle hook of one member can release another.
+            for handle in handles { try requireOwned(handle) }
             return result
         } catch {
             for registration in added.reversed() { detach(registration) }
             throw error
-        }
-    }
-
-    func performForAllInstances(_ action: (ViewModel) -> Void) {
-        for registration in Array(registrations.values) {
-            let handle = registration.handle
-            guard !handle.isDisposedAny, let vm = handle.anyValue as? ViewModel else { continue }
-            action(vm)
         }
     }
 
@@ -113,6 +107,13 @@ final class AutoDisposeInstanceController {
         }
     }
 
+    private func requireOwned(_ handle: any _AnyHandle) throws {
+        try requireLive(handle)
+        guard handle.containsDirectBinding(binding.id) else {
+            throw ViewModelError("Ownership was released while binding an instance.")
+        }
+    }
+
     private func validateAttachment(_ handle: any _AnyHandle) throws {
         try requireLive(handle)
         if registrations[ObjectIdentifier(handle)] == nil,
@@ -131,10 +132,7 @@ final class AutoDisposeInstanceController {
             // Internal callers can remove one ledger's direct source. A normal
             // read repairs it without duplicating the existing registration.
             try handle.bindOwner(binding)
-            try requireLive(handle)
-            guard handle.containsDirectBinding(binding.id) else {
-                throw ViewModelError("Ownership was released while binding an instance.")
-            }
+            try requireOwned(handle)
             return nil
         }
         let publish = (handle.value as? ViewModel).flatMap { onInstanceAttached?(handle, $0) }
@@ -149,10 +147,7 @@ final class AutoDisposeInstanceController {
             // Graph adjacency and disposal tracking must exist before onBind.
             try handle.bindOwner(binding)
             if registrations[key] === registration { publish?() }
-            try requireLive(handle)
-            guard handle.containsDirectBinding(binding.id) else {
-                throw ViewModelError("Ownership was released while binding an instance.")
-            }
+            try requireOwned(handle)
             return registrations[key] === registration ? registration : nil
         } catch {
             detach(registration)
@@ -184,6 +179,8 @@ final class AutoDisposeInstanceController {
 protocol _AnyHandle: AnyObject {
     var anyValue: AnyObject? { get }
     var isDisposedAny: Bool { get }
+    var identity: InstanceIdentity { get }
+    func containsDirectBinding(_ id: String) -> Bool
     func bindOwnerAny(_ owner: ViewModelBinding, source: AnyObject) throws
     func unbindOwnerAny(_ owner: ViewModelBinding, source: AnyObject?)
 }

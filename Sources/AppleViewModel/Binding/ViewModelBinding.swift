@@ -55,6 +55,10 @@ open class ViewModelBinding {
 
     var isDependencyBinding: Bool { false }
 
+    /// Whether `onUpdate` runs with each notification, instead of once after all of
+    /// them have been delivered.
+    var updatesImmediately: Bool { false }
+
     public private(set) var isDisposed: Bool = false
 
     public var isPaused: Bool { pauseController.isPaused }
@@ -63,9 +67,12 @@ open class ViewModelBinding {
     /// Used to de-duplicate repeated `addListener` calls on the same VM.
     private var watchedViewModels: [ObjectIdentifier: () -> Void] = [:]
 
-    /// Per-subscription teardown closures (from `listen`, `listenState`, etc.).
     private var disposes: [() -> Void] = []
-    private var subscriptions: [BindingSubscription] = []
+
+    /// `listen*` registrations by cache identity. Unlike a getter they are not
+    /// evaluated again after a recycle, so each one stays here and moves to the
+    /// replacement when this binding resolves it.
+    private var subscriptions: [InstanceIdentity: [BindingSubscription]] = [:]
 
     /// Set to true when a notification arrives while we are paused. Drained on resume.
     private var hasMissedUpdates: Bool = false
@@ -73,18 +80,10 @@ open class ViewModelBinding {
     private var instanceAttachingHook: ((any _AnyHandle, ViewModel) throws -> Void)?
     private var instanceAttachedHook: ((any _AnyHandle, ViewModel) -> (() -> Void)?)?
     private var instanceDetachedHook: ((any _AnyHandle, ViewModel) -> (() -> Void)?)?
-    private var viewModelUpdateHook: ((ViewModel) -> Void)?
     private let defaultViewModelKey = AnyHashable(ViewModelPrivateKey())
 
-    private struct ResolutionIdentity: Hashable {
-        let type: ObjectIdentifier
-        let key: AnyHashable
-    }
-
     /// Handles already resolved through a spec and directly owned by this binding.
-    /// A reverse index makes generation teardown independent of the cache size.
-    private var resolvedHandles: [ResolutionIdentity: any _AnyHandle] = [:]
-    private var resolvedHandleIdentities: [ObjectIdentifier: ResolutionIdentity] = [:]
+    private var resolvedHandles: [InstanceIdentity: any _AnyHandle] = [:]
 
     private lazy var instanceController: AutoDisposeInstanceController = {
         AutoDisposeInstanceController(
@@ -94,7 +93,7 @@ open class ViewModelBinding {
                 try self?.instanceAttachingHook?(handle, viewModel)
             },
             onInstanceAttached: { [weak self] handle, viewModel in
-                self?.instanceAttachedHook?(handle, viewModel)
+                self?.handleInstanceAttached(handle, viewModel: viewModel)
             },
             onInstanceDetached: { [weak self] handle, viewModel in
                 self?.handleInstanceDetached(handle, viewModel: viewModel)
@@ -102,9 +101,14 @@ open class ViewModelBinding {
         )
     }()
 
-    private lazy var _pauseController: PauseAwareController = makePauseController()
+    private var installedPauseController: PauseAwareController?
 
-    public var pauseController: PauseAwareController { _pauseController }
+    public var pauseController: PauseAwareController {
+        if let installedPauseController { return installedPauseController }
+        let created = makePauseController()
+        installedPauseController = created
+        return created
+    }
 
     public init() {}
 
@@ -118,53 +122,103 @@ open class ViewModelBinding {
             + "an unkeyed binding-private identity would not be globally reachable."
     }
 
-    private func handleInstanceChange() {
-        if markViewModelBindingUpdated(self) { onUpdate() }
+    /// A resolved ViewModel is being recycled. Its host refreshes even while it is
+    /// paused, because it still shows a disposed ViewModel.
+    private func handleInstanceChange() { requestUpdate(isForced: true) }
+
+    private func requestUpdate(isForced: Bool) {
+        if updatesImmediately {
+            onUpdate()
+        } else {
+            requestViewModelBindingRefresh(self, isForced: isForced)
+        }
+    }
+
+    /// Runs `onUpdate` for the changes of one propagation.
+    func refreshAfterPropagation(isForced: Bool) {
+        // A listener that ran later can have paused this binding.
+        if isPaused, !isForced { hasMissedUpdates = true } else { onUpdate() }
+    }
+
+    private func handleInstanceAttached(_ handle: any _AnyHandle, viewModel: ViewModel) -> (() -> Void)? {
+        let publish = instanceAttachedHook?(handle, viewModel)
+        return { [weak self] in
+            self?.resumeSubscriptions(to: handle.identity, on: viewModel)
+            publish?()
+        }
     }
 
     private func handleInstanceDetached(_ handle: any _AnyHandle, viewModel: ViewModel) -> (() -> Void)? {
-        if let identity = resolvedHandleIdentities.removeValue(forKey: ObjectIdentifier(handle)),
-           resolvedHandles[identity] === handle {
-            resolvedHandles.removeValue(forKey: identity)
-        }
+        let identity = handle.identity
+        if resolvedHandles[identity] === handle { resolvedHandles.removeValue(forKey: identity) }
         watchedViewModels.removeValue(forKey: ObjectIdentifier(viewModel))?()
-        let attached = subscriptions.filter { $0.isAttached(to: viewModel) }
-        for subscription in attached {
-            subscription.dispose()
-            subscriptions.removeAll { $0 === subscription }
-        }
+        // Only a recycle can be followed by a replacement; an unbind ends them.
+        releaseSubscriptions(to: identity, on: viewModel, expectsReplacement: handle.isDisposedAny)
         return instanceDetachedHook?(handle, viewModel)
+    }
+
+    private func resumeSubscriptions(to identity: InstanceIdentity, on viewModel: ViewModel) {
+        guard let registered = subscriptions[identity] else { return }
+        let current = registered.filter { !$0.isObsolete }
+        subscriptions[identity] = current.isEmpty ? nil : current
+        // A listener told earlier about a recycle can resolve the replacement
+        // before this binding has been told, so some may still be attached to the
+        // recycled generation.
+        for subscription in current { subscription.attach(to: viewModel) }
+        // Releases the obsolete ones here, for the same reason as in `dispose()`.
+        withExtendedLifetime(registered) {}
+    }
+
+    private func releaseSubscriptions(
+        to identity: InstanceIdentity,
+        on viewModel: ViewModel,
+        expectsReplacement: Bool
+    ) {
+        guard let registered = subscriptions[identity] else { return }
+        if !expectsReplacement {
+            let remaining = registered.filter { !$0.isAttached(to: viewModel) }
+            subscriptions[identity] = remaining.isEmpty ? nil : remaining
+        }
+        for subscription in registered where subscription.isAttached(to: viewModel) {
+            subscription.detach()
+        }
     }
 
     /// Override to install default pause providers for a subclass.
     open func makePauseController() -> PauseAwareController {
-        PauseAwareController(
+        let controller = PauseAwareController(
             onPause: { [weak self] in self?.onPause() },
             onResume: { [weak self] in self?.onResume() }
         )
+        // A provider that an override adds can pause at once, and `onPause` can read
+        // `isPaused` then.
+        installedPauseController = controller
+        return controller
     }
 
     // MARK: - Hooks
 
-    /// Called when any watched ViewModel triggers `notifyListeners`.
-    /// Subclasses (SwiftUI host, UIKit view controller, etc.) override this to refresh UI.
+    /// Called after watched ViewModels change. Subclasses override this to refresh
+    /// their UI.
     ///
-    /// Treat it as a refresh request: within one synchronous propagation
-    /// transaction a root binding receives only the first notification, and later
-    /// changes in the same transaction are coalesced into it. Read state when the
-    /// deferred refresh runs (`objectWillChange`, `setNeedsLayout()`), and use
-    /// `listen` / `listenState` / `listenStateSelect` for reactions that must see
-    /// every transition.
+    /// One synchronous propagation calls it once, after every notification has been
+    /// delivered, even when several ViewModels changed, so it reads final values. It
+    /// is called again only if the `onUpdate` of another binding then changes
+    /// something this one watches; changes this method makes itself do not call it
+    /// again. Use `listen` / `listenState` / `listenStateSelect` for reactions that
+    /// must see every transition.
+    ///
+    /// It is also called when a resolved ViewModel is recycled, even while this
+    /// binding is paused, and once after a pause that missed updates.
     open func onUpdate() {}
 
     open func onPause() {}
 
     open func onResume() {
-        if hasMissedUpdates {
-            hasMissedUpdates = false
-            onUpdate()
-            viewModelLog("\(type(of: self)) resumed with missed updates; fired once")
-        }
+        guard hasMissedUpdates else { return }
+        hasMissedUpdates = false
+        viewModelLog("\(type(of: self)) resumed with missed updates; refreshing once")
+        requestUpdate(isForced: false)
     }
 
     // MARK: - Public API
@@ -184,7 +238,7 @@ open class ViewModelBinding {
     public func watchThrowing<VM: ViewModel>(
         _ factory: any ViewModelFactory<VM>
     ) throws -> VM {
-        try getViewModel(factory: factory, listen: true)
+        try resolve(factory, listen: true)
     }
 
     /// Primary resolution API. Resolve or create from a stable spec/factory
@@ -200,7 +254,7 @@ open class ViewModelBinding {
     public func readThrowing<VM: ViewModel>(
         _ factory: any ViewModelFactory<VM>
     ) throws -> VM {
-        try getViewModel(factory: factory, listen: false)
+        try resolve(factory, listen: false)
     }
 
     /// Advanced lookup-only API. Find an already-created ViewModel by key or tag
@@ -210,20 +264,14 @@ open class ViewModelBinding {
     /// Reading an older instance does not change that order. Ambiguous tag
     /// queries emit a diagnostic in DEBUG builds when logging is enabled.
     public func watchCached<VM: ViewModel>(key: AnyHashable? = nil, tag: AnyHashable? = nil) throws -> VM {
-        try getViewModel(
-            arg: InstanceArg(key: key, tag: tag),
-            listen: true
-        )
+        try lookUp(key: key, tag: tag, listen: true)
     }
 
     /// Advanced lookup-only API. Like `watchCached` but does not subscribe.
     /// Prefer `read(_:)` with a stable spec for normal dependency resolution.
     /// With neither key nor tag, returns the newest cached instance of `VM`.
     public func readCached<VM: ViewModel>(key: AnyHashable? = nil, tag: AnyHashable? = nil) throws -> VM {
-        try getViewModel(
-            arg: InstanceArg(key: key, tag: tag),
-            listen: false
-        )
+        try lookUp(key: key, tag: tag, listen: false)
     }
 
     /// Advanced lookup-only API that returns `nil` on a cache miss.
@@ -305,12 +353,18 @@ open class ViewModelBinding {
         try instanceController.getInstancesByTag(VM.self, tag: tag)
     }
 
+    /// Listen for changes of the ViewModel that `factory` resolves, until this
+    /// binding is disposed or unbinds it.
+    ///
+    /// After `recycle`, the listener follows the replacement as soon as this binding
+    /// resolves the same type and key again. A binding that only listens must call
+    /// `read(_:)` with the spec to follow it, for example in `onUpdate`. This also
+    /// applies to `listenState` and `listenStateSelect`.
     public func listen<VM: ViewModel>(
         _ factory: any ViewModelFactory<VM>,
         onChanged: @escaping () throws -> Void
     ) {
-        let vm = read(factory)
-        addSubscription(vm) { value in value.listen(onChanged: onChanged) }
+        addSubscription(factory) { $0.listen(onChanged: onChanged) }
     }
 
     /// Observe actual transitions. `previous` has type `S`, including `nil`
@@ -319,8 +373,7 @@ open class ViewModelBinding {
         _ factory: any ViewModelFactory<VM>,
         onChanged: @escaping (S, S) throws -> Void
     ) where VM: StateViewModel<S> {
-        let vm = read(factory)
-        addSubscription(vm) { value in value.listenState(onChanged: onChanged) }
+        addSubscription(factory) { $0.listenState(onChanged: onChanged) }
     }
 
     public func listenStateSelect<VM, S, R: Equatable>(
@@ -329,13 +382,8 @@ open class ViewModelBinding {
         equals: ((R, R) -> Bool)? = nil,
         onChanged: @escaping (R, R) throws -> Void
     ) where VM: StateViewModel<S> {
-        let vm = read(factory)
-        addSubscription(vm) { value in
-            value.listenStateSelect(
-                selector: selector,
-                equals: equals,
-                onChanged: onChanged
-            )
+        addSubscription(factory) {
+            $0.listenStateSelect(selector: selector, equals: equals, onChanged: onChanged)
         }
     }
 
@@ -347,13 +395,8 @@ open class ViewModelBinding {
         equals: @escaping (R, R) -> Bool,
         onChanged: @escaping (R, R) throws -> Void
     ) where VM: StateViewModel<S> {
-        let vm = read(factory)
-        addSubscription(vm) { value in
-            value.listenStateSelect(
-                selector: selector,
-                equals: equals,
-                onChanged: onChanged
-            )
+        addSubscription(factory) {
+            $0.listenStateSelect(selector: selector, equals: equals, onChanged: onChanged)
         }
     }
 
@@ -378,11 +421,11 @@ open class ViewModelBinding {
     // MARK: - Pause provider management
 
     public func addPauseProvider(_ provider: any ViewModelBindingPauseProvider) {
-        _pauseController.addProvider(provider)
+        pauseController.addProvider(provider)
     }
 
     public func removePauseProvider(_ provider: any ViewModelBindingPauseProvider) {
-        _pauseController.removeProvider(provider)
+        pauseController.removeProvider(provider)
     }
 
     // MARK: - Teardown
@@ -391,63 +434,52 @@ open class ViewModelBinding {
         if isDisposed { return }
         isDisposed = true
         resolvedHandles.removeAll()
-        resolvedHandleIdentities.removeAll()
         for disposer in Array(watchedViewModels.values) { disposer() }
         watchedViewModels.removeAll()
-        for subscription in subscriptions { subscription.dispose() }
-        subscriptions.removeAll()
+        // Releasing a listener can run the `deinit` of an object that it owns, which
+        // can call this binding again, so let the access to the dictionary end first.
+        let registered = subscriptions
+        subscriptions = [:]
+        for subscription in registered.values.joined() { subscription.detach() }
         for d in disposes {
             d()
         }
         disposes.removeAll()
-        _pauseController.dispose()
+        pauseController.dispose()
         instanceController.dispose()
     }
 
     // MARK: - Internals
 
-    /// Generic resolve: key → cache hit, else factory → create, else tag → cache hit.
-    private func getViewModel<VM: ViewModel>(
-        factory: (any ViewModelFactory<VM>)? = nil,
-        arg: InstanceArg = InstanceArg(),
-        listen: Bool
-    ) throws -> VM {
-        guard !isDisposed else {
-            throw ViewModelError("Cannot get \(VM.self): binding is disposed.")
-        }
-
-        if let key = arg.key {
-            // 只有 key 不可解析才允许回退；所有权连接失败必须保留原始错误。
-            if factory == nil, arg.tag == nil {
-                return try requireExistingViewModel(arg: InstanceArg(key: key), listen: listen)
-            }
-            if try InstanceManager.shared.containsLiveKey(VM.self, key: key) {
-                return try requireExistingViewModel(arg: InstanceArg(key: key), listen: listen)
-            }
-        }
-
-        if let factory {
-            return try createViewModel(factory: factory, listen: listen)
-        }
-
-        return try requireExistingViewModel(
-            arg: InstanceArg(tag: arg.tag),
-            listen: listen
-        )
+    private func requireNotDisposed<VM: ViewModel>(resolving type: VM.Type) throws {
+        if isDisposed { throw ViewModelError("Cannot get \(type): binding is disposed.") }
     }
 
-    /// Throws when no ViewModel matches the supplied lookup criteria.
-    private func requireExistingViewModel<VM: ViewModel>(
-        arg: InstanceArg,
+    /// Cache-only resolution: by key if there is one, otherwise the newest match.
+    private func lookUp<VM: ViewModel>(
+        key: AnyHashable?,
+        tag: AnyHashable?,
         listen: Bool
     ) throws -> VM {
-        let vm: VM = try instanceController.getInstance(
-            VM.self,
-            factory: InstanceFactory<VM>(arg: arg)
-        )
-        if listen {
-            addListener(vm)
+        try requireNotDisposed(resolving: VM.self)
+        var arg = InstanceArg(tag: tag)
+        if let key {
+            // 只有 key 不可解析才允许回退；所有权连接失败必须保留原始错误。
+            let canFallBack = try tag != nil
+                && !InstanceManager.shared.containsLiveKey(VM.self, key: key)
+            if !canFallBack { arg = InstanceArg(key: key) }
         }
+        let vm = try instanceController.getInstance(VM.self, factory: InstanceFactory(arg: arg))
+        if listen { addListener(vm) }
+        return vm
+    }
+
+    private func resolve<VM: ViewModel>(
+        _ factory: any ViewModelFactory<VM>,
+        listen: Bool
+    ) throws -> VM {
+        let vm = try resolveHandle(factory).requireInstance()
+        if listen { addListener(vm) }
         return vm
     }
 
@@ -458,11 +490,10 @@ open class ViewModelBinding {
     /// child during construction creates its own stable dependency binding and
     /// uses the stack only to discover the initial external owner. Afterward,
     /// that generation-owned binding is independent of any particular root.
-    private func createViewModel<VM: ViewModel>(
-        factory: any ViewModelFactory<VM>,
-        listen: Bool
-    ) throws -> VM {
-        // getViewModel validates liveness immediately before entering this path.
+    private func resolveHandle<VM: ViewModel>(
+        _ factory: any ViewModelFactory<VM>
+    ) throws -> InstanceHandle<VM> {
+        try requireNotDisposed(resolving: VM.self)
         let configuredKey = factory.key()
         let aliveForever = factory.aliveForever()
         if let validationError = Self.aliveForeverKeyValidationError(
@@ -472,90 +503,146 @@ open class ViewModelBinding {
             throw ViewModelError(validationError)
         }
         let key = configuredKey ?? defaultViewModelKey
-        let identity = ResolutionIdentity(type: ObjectIdentifier(VM.self), key: key)
-        let vm: VM
-        if let cached = resolvedHandles[identity] as? InstanceHandle<VM>,
-           !cached.isDisposed,
-           !InstanceManager.shared.isResetting,
-           cached.containsDirectBinding(id),
-           let instance = cached.value,
-           !instance.isDisposed,
-           instance.refHandler.hasDirectRef(self) {
-            // Propagated parent ownership alone is insufficient: both direct
-            // ownership records must still exist before skipping bind/addRef.
-            vm = instance
-        } else {
-            if let stale = resolvedHandles.removeValue(forKey: identity) {
-                resolvedHandleIdentities.removeValue(forKey: ObjectIdentifier(stale))
-            }
-            let instanceFactory = InstanceFactory<VM>(
-                builder: { try factory.buildThrowing() },
-                arg: InstanceArg(key: key, tag: factory.tag(), aliveForever: aliveForever)
-            )
-            let handle = try ViewModelBinding.withBuilding(self) {
-                try instanceController.getHandle(VM.self, factory: instanceFactory)
-            }
-            vm = try handle.requireInstance()
-            resolvedHandles[identity] = handle
-            resolvedHandleIdentities[ObjectIdentifier(handle)] = identity
+        let identity = InstanceIdentity(type: ObjectIdentifier(VM.self), key: key)
+        if let cached = resolvedHandles[identity] as? InstanceHandle<VM>, canReuse(cached) {
+            #if DEBUG
+            if configuredKey == nil { warnAboutIgnoredArguments(of: factory, resolving: cached) }
+            #endif
+            return cached
         }
 
-        if listen {
-            addListener(vm)
+        let instanceFactory = InstanceFactory<VM>(
+            builder: { try factory.buildThrowing() },
+            arg: InstanceArg(key: key, tag: factory.tag(), aliveForever: aliveForever)
+        )
+        // One propagation: a constructor can change a ViewModel that a binding
+        // watches, whose refresh may resolve this one and has to find it.
+        func resolveInRegistry() throws -> InstanceHandle<VM> {
+            try runInViewModelUpdateTransaction {
+                try ViewModelBinding.withBuilding(self) {
+                    try instanceController.getHandle(VM.self, factory: instanceFactory)
+                }
+            }
         }
-        return vm
+        var handle = try resolveInRegistry()
+        // Such a refresh can also release or recycle this one, or dispose this
+        // binding. Once is enough, unless every refresh does it.
+        if !isDisposed, !holds(handle) { handle = try resolveInRegistry() }
+        try requireNotDisposed(resolving: VM.self)
+        guard holds(handle) else {
+            throw ViewModelError("\(VM.self) was released while it was being resolved.")
+        }
+        resolvedHandles[identity] = handle
+        #if DEBUG
+        if configuredKey == nil { warnAboutIgnoredArguments(of: factory, resolving: handle) }
+        #endif
+        return handle
     }
 
-    /// Attach a generic listener that forwards every `notifyListeners` call to
-    /// `onUpdate()`. Calls are deduplicated per VM.
+    private func holds(_ handle: any _AnyHandle) -> Bool {
+        !handle.isDisposedAny && handle.containsDirectBinding(id)
+    }
+
+    /// Propagated parent ownership alone is insufficient: both direct ownership
+    /// records must still exist before skipping bind/addRef.
+    private func canReuse<VM: ViewModel>(_ handle: InstanceHandle<VM>) -> Bool {
+        guard holds(handle), !InstanceManager.shared.isResetting, let instance = handle.value else {
+            return false
+        }
+        return !instance.isDisposed && instance.refHandler.hasDirectRef(self)
+    }
+
+    #if DEBUG
+    /// Warns once per instance when an unkeyed spec is called with other values
+    /// than the ones its cached instance was built from.
+    private func warnAboutIgnoredArguments<VM: ViewModel>(
+        of factory: any ViewModelFactory<VM>,
+        resolving handle: InstanceHandle<VM>
+    ) {
+        guard let viewModel = handle.value else { return }
+        let arguments = (factory as? ViewModelSpec<VM>)?.debugArguments ?? []
+        guard let built = viewModel.debugBuildArguments else {
+            viewModel.debugBuildArguments = arguments.map(Self.plainValue)
+            return
+        }
+        guard ViewModel.config.isLoggingEnabled, built.count == arguments.count else { return }
+        let requested = arguments.map(Self.plainValue)
+        for case let (old?, new?) in zip(built, requested) where old != new {
+            viewModel.debugBuildArguments = []
+            InstanceManager.shared.debugWarningHandler(
+                "AppleViewModel warning: \(VM.self) was built with \(old) but is now requested "
+                    + "with \(new). The spec has no key, so the first instance is reused and the "
+                    + "new argument is ignored. Derive the key from the arguments, for example "
+                    + "`key: { AnyHashable($0) }`, to get one instance per value."
+            )
+            return
+        }
+    }
+
+    /// `nil` for what two calls cannot be compared by, such as NaN, which differs even
+    /// from itself.
+    private static func plainValue(_ argument: Any) -> AnyHashable? {
+        var limit = 100
+        guard let value = argument as? AnyHashable, isPlain(value.base, &limit), value == value else {
+            return nil
+        }
+        return value
+    }
+
+    /// Whether `value` consists only of values, and of no more than `limit`. A class
+    /// instance or a closure can be new on every call without meaning anything new, and
+    /// keeping one could also keep the page alive that it belongs to. A collection can be
+    /// large, and a recursive value too deep to look into.
+    private static func isPlain(_ value: Any, _ limit: inout Int) -> Bool {
+        limit -= 1
+        if value is URL { return true } // It wraps an object.
+        guard limit > 0, !(value is Data) else { return false }
+        let mirror = Mirror(reflecting: value)
+        switch mirror.displayStyle {
+        case .class, .collection, .dictionary, .set: return false
+        case .tuple: break // What an enum case holds.
+        default: guard value is AnyHashable else { return false }
+        }
+        for child in mirror.children where !isPlain(child.value, &limit) { return false }
+        return true
+    }
+    #endif
+
+    /// Refresh this binding when `vm` changes. Calls are deduplicated per VM.
     private func addListener(_ vm: ViewModel) {
         let key = ObjectIdentifier(vm)
         if watchedViewModels[key] != nil { return }
-        let disposer = vm.listen(onChanged: { [weak self, weak vm] in
-            guard let self, let vm else { return }
-            if self.isDisposed { return }
-            if self._pauseController.isPaused {
+        watchedViewModels[key] = vm.listen(onChanged: { [weak self] in
+            guard let self, !self.isDisposed else { return }
+            if self.isPaused {
                 self.hasMissedUpdates = true
                 viewModelLog("\(type(of: self)) paused, delay rebuild")
                 return
             }
-            // Dependency scopes forward every business notification. Only root
-            // refresh requests are coalesced across queued state transitions.
-            if self.isDependencyBinding || markViewModelBindingUpdated(self) {
-                self.onViewModelUpdate(vm)
-            }
+            self.requestUpdate(isForced: false)
         })
-        watchedViewModels[key] = disposer
     }
 
     private func addSubscription<VM: ViewModel>(
-        _ viewModel: VM,
+        _ factory: any ViewModelFactory<VM>,
         attach: @escaping (VM) -> () -> Void
     ) {
-        subscriptions.append(BindingSubscription(
-            viewModel: viewModel,
-            attach: { value in attach(value as! VM) }
-        ))
-    }
-
-    private func onViewModelUpdate(_ viewModel: ViewModel) {
-        if let viewModelUpdateHook {
-            viewModelUpdateHook(viewModel)
-        } else {
-            onUpdate()
+        failFastResolution {
+            let handle = try resolveHandle(factory)
+            let subscription = BindingSubscription(attach: { attach($0 as! VM) })
+            subscription.attach(to: try handle.requireInstance())
+            subscriptions[handle.identity, default: []].append(subscription)
         }
     }
 
     func installDependencyHooks(
         attaching: @escaping (any _AnyHandle, ViewModel) throws -> Void,
         attached: @escaping (any _AnyHandle, ViewModel) -> (() -> Void)?,
-        detached: @escaping (any _AnyHandle, ViewModel) -> (() -> Void)?,
-        updated: @escaping (ViewModel) -> Void
+        detached: @escaping (any _AnyHandle, ViewModel) -> (() -> Void)?
     ) {
         instanceAttachingHook = attaching
         instanceAttachedHook = attached
         instanceDetachedHook = detached
-        viewModelUpdateHook = updated
     }
 
     private func failFastResolution<Result>(
@@ -569,21 +656,33 @@ open class ViewModelBinding {
     }
 }
 
+/// One `listen*` registration, attached to one ViewModel generation at a time.
 @MainActor
 private final class BindingSubscription {
-    private let viewModel: ViewModel
-    private var disposer: (() -> Void)?
+    private let listen: (ViewModel) -> () -> Void
+    private let resetCount = InstanceManager.shared.resetCount
+    private var viewModel: ViewModel?
+    private var cancel: (() -> Void)?
 
-    init(viewModel: ViewModel, attach: @escaping (ViewModel) -> () -> Void) {
-        self.viewModel = viewModel
-        disposer = attach(viewModel)
-    }
+    init(attach: @escaping (ViewModel) -> () -> Void) { listen = attach }
+
+    /// Whether `ViewModel.reset()` ended the runtime it was registered in.
+    var isObsolete: Bool { resetCount != InstanceManager.shared.resetCount }
 
     func isAttached(to value: ViewModel) -> Bool { viewModel === value }
 
-    func dispose() {
-        disposer?()
-        disposer = nil
+    /// Moves to `value` from the generation it is attached to, if any.
+    func attach(to value: ViewModel) {
+        guard !isAttached(to: value) else { return }
+        detach()
+        viewModel = value
+        cancel = listen(value)
+    }
+
+    func detach() {
+        cancel?()
+        cancel = nil
+        viewModel = nil
     }
 }
 

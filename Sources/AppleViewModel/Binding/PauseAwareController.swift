@@ -35,11 +35,9 @@ public final class PauseAwareController {
         if disposed { return }
         let id = ObjectIdentifier(provider)
         providers.removeAll { slot in
-            if slot.id == id {
-                slot.task?.cancel()
-                return true
-            }
-            return false
+            guard slot.id == id else { return false }
+            slot.cancel?()
+            return true
         }
         providerStates.removeValue(forKey: id)
         reevaluate()
@@ -48,9 +46,7 @@ public final class PauseAwareController {
     public func dispose() {
         guard !disposed else { return }
         disposed = true
-        for slot in providers {
-            slot.task?.cancel()
-        }
+        for slot in providers { slot.cancel?() }
         providers.removeAll()
         providerStates.removeAll()
     }
@@ -58,9 +54,16 @@ public final class PauseAwareController {
     // MARK: - Internals
 
     private func subscribe(_ slot: ProviderSlot) {
-        let stream = slot.provider.pauseStateChanges
         let id = slot.id
-        slot.task = Task { @MainActor [weak self, weak slot] in
+        if let provider = slot.provider as? BasePauseProvider {
+            slot.cancel = provider.observe { [weak self] shouldPause in
+                self?.providerStates[id] = shouldPause
+                self?.reevaluate()
+            }
+            return
+        }
+        let stream = slot.provider.pauseStateChanges
+        let task = Task { @MainActor [weak self, weak slot] in
             for await shouldPause in stream {
                 // Cancellation cannot retract an element whose next() has
                 // already resumed. Check the exact subscription, not just the
@@ -73,6 +76,7 @@ public final class PauseAwareController {
                 self.reevaluate()
             }
         }
+        slot.cancel = { task.cancel() }
     }
 
     private func reevaluate() {
@@ -87,12 +91,12 @@ public final class PauseAwareController {
         }
     }
 
-    /// Holds a provider together with the task iterating its pause stream, so
-    /// `removeProvider` / `dispose` can cancel the iteration cleanly.
+    /// Holds a provider together with the cancellation of its subscription, for
+    /// `removeProvider` and `dispose`.
     private final class ProviderSlot {
         let id: ObjectIdentifier
         let provider: any ViewModelBindingPauseProvider
-        var task: Task<Void, Never>?
+        var cancel: (() -> Void)?
 
         init(provider: any ViewModelBindingPauseProvider) {
             self.id = ObjectIdentifier(provider)

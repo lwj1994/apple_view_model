@@ -1,5 +1,12 @@
 import Foundation
 
+/// What the registry finds an instance by. A replacement created after a recycle
+/// has the same identity.
+struct InstanceIdentity: Hashable {
+    let type: ObjectIdentifier
+    let key: AnyHashable?
+}
+
 /// Reference-counted wrapper around a single managed instance (typically a `ViewModel`).
 ///
 /// Responsibilities, mirrored from the Dart `InstanceHandle`:
@@ -26,12 +33,11 @@ final class InstanceHandle<Value: AnyObject> {
     /// even while its value remains accessible to internal teardown listeners.
     var isDisposed: Bool { disposing || disposed }
 
-    private struct ListenerEntry {
-        let id: UUID
-        let callback: (InstanceHandle<Value>) throws -> Void
+    var identity: InstanceIdentity {
+        InstanceIdentity(type: ObjectIdentifier(Value.self), key: arg.key)
     }
 
-    private var listeners: [ListenerEntry] = []
+    private var listeners = ListenerList<(InstanceHandle<Value>) throws -> Void>()
     private var disposing = false
     private var disposed = false
     private var pendingOwnerChange: (() -> Void)?
@@ -175,10 +181,7 @@ final class InstanceHandle<Value: AnyObject> {
         bindingSources.removeAll()
         directBindingSources.removeAll()
         pendingOwnerChange = (value as? ViewModel)?.refHandler.commitClearRefs()
-        for id in ids {
-            notifyUnbind(id: id)
-        }
-        finishDisposal()
+        finishDisposal(unbinding: ids)
     }
 
     /// Subscribe to this handle's disposal notification. Returns a cancellation closure.
@@ -186,11 +189,8 @@ final class InstanceHandle<Value: AnyObject> {
         _ listener: @escaping (InstanceHandle<Value>) throws -> Void
     ) -> () -> Void {
         guard !isDisposed else { return {} }
-        let id = UUID()
-        listeners.append(ListenerEntry(id: id, callback: listener))
-        return { [weak self] in
-            self?.listeners.removeAll { $0.id == id }
-        }
+        let token = listeners.add(listener)
+        return { [weak self] in self?.listeners.remove(token) }
     }
 
     // MARK: - Internals
@@ -207,10 +207,13 @@ final class InstanceHandle<Value: AnyObject> {
 
     /// Keep the value alive until listeners have removed registry/owner paths,
     /// but reject recursive disposal and resolution throughout that fan-out.
-    private func finishDisposal() {
-        // 传播回调可能提前 recycle/reset，必须在销毁前补齐已提交的最终解绑。
-        publishPendingUnbinds()
+    private func finishDisposal(unbinding ids: [String] = []) {
+        // One propagation: a hook can notify a binding, whose refresh finds the
+        // replacement only after the Store has removed this generation.
         runInViewModelUpdateTransaction {
+            for id in ids { notifyUnbind(id: id) }
+            // 传播回调可能提前 recycle/reset，必须在销毁前补齐已提交的最终解绑。
+            publishPendingUnbinds()
             // Store eviction runs first. Propagated unbind callbacks can then
             // resolve a replacement through the normal cache-miss path.
             notifyListeners()
@@ -266,11 +269,10 @@ final class InstanceHandle<Value: AnyObject> {
     }
 
     private func notifyListeners() {
-        let snapshot = listeners
-        for entry in snapshot {
-            guard listeners.contains(where: { $0.id == entry.id }) else { continue }
+        for token in listeners.tokens {
+            guard let callback = listeners[token] else { continue }
             do {
-                try entry.callback(self)
+                try callback(self)
             } catch {
                 reportViewModelError(
                     error,

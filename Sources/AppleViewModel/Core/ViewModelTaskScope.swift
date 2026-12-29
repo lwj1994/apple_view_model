@@ -13,18 +13,12 @@ public final class ViewModelTaskScope {
     // final cancellation fallback without requiring Swift 6.2 isolated deinit.
     nonisolated(unsafe) private var cancellationHandlers:
         [UUID: @Sendable () -> Void] = [:]
-    private var isDisposed = false
+    private(set) var isDisposed = false
     private var sequentialIOTail: Task<Void, Never>?
 
     var activeTaskCount: Int { cancellationHandlers.count }
 
-    init() {
-        // Failed construction never reaches ViewModel.onDispose. A Task can
-        // retain its ViewModel (and this scope), so deinit alone cannot provide
-        // cancellation for that path. Hold the scope until commit/rollback and
-        // cancel immediately if the enclosing builder fails.
-        registerViewModelConstructionRollback { self.dispose() }
-    }
+    init() {}
 
     /// Creates a main-actor Task owned by the ViewModel generation.
     ///

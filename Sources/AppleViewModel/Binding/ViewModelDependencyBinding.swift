@@ -34,14 +34,23 @@ final class ViewModelDependencyBinding: ViewModelBinding {
 
     override var isDependencyBinding: Bool { true }
 
+    /// The parent can have listeners that need every notification.
+    override var updatesImmediately: Bool { true }
+
+    /// - Parameter isBeingBuilt: Whether the builder of `parent` is running. Nothing
+    ///   owns the parent then, so the binding that resolves it stands in.
     init(
         parent: ViewModel,
-        parentHandler: ViewModelBindingHandler
+        parentHandler: ViewModelBindingHandler,
+        isBeingBuilt: Bool
     ) {
         self.parent = parent
         super.init()
 
-        for owner in parentHandler.constructionExternalOwners { insertPropagated(owner) }
+        let owners = isBeingBuilt
+            ? parentHandler.constructionExternalOwners
+            : parentHandler.externalOwners
+        for owner in owners { insertPropagated(owner) }
         installDependencyHooks(
             attaching: { [weak self] _, viewModel in
                 try self?.requireAcyclicDependency(viewModel)
@@ -51,12 +60,8 @@ final class ViewModelDependencyBinding: ViewModelBinding {
             },
             detached: { [weak self] handle, _ in
                 self?.handleDetached(handle)
-            },
-            updated: { [weak self] _ in
-                self?.onUpdate()
             }
         )
-        registerViewModelConstructionRollback { [weak self] in self?.dispose() }
         removeOwnerListener = parentHandler.addOwnerDeltaListener {
             [weak self, weak parentHandler] revision, owner, added in
             guard let self, let parentHandler else { return }

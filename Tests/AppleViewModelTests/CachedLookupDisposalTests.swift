@@ -91,6 +91,7 @@ final class CachedLookupDisposalTests: XCTestCase {
                 matches.map { ObjectIdentifier($0) },
                 [newestLive, oldestLive].map { ObjectIdentifier($0) }
             )
+        } afterDisposal: { reader, newestLive, oldestLive in
             var updates = 0
             reader.refresh = { updates += 1 }
             newestLive.increment()
@@ -101,17 +102,36 @@ final class CachedLookupDisposalTests: XCTestCase {
 
     func test_watchLookupSubscribesToLiveFallbackWithoutDuplicateListeners() {
         withDisposingNewest { reader, newestLive, _, _ in
+            let tagged: CachedLookupDisposalViewModel = try reader.watchCached(tag: "shared")
+            let latest: CachedLookupDisposalViewModel = try reader.watchCached()
+            XCTAssertTrue(tagged === newestLive)
+            XCTAssertTrue(latest === newestLive)
+        } afterDisposal: { reader, newestLive, oldestLive in
             var updates = 0
             reader.refresh = { updates += 1 }
-            let tagged: CachedLookupDisposalViewModel = try reader.watchCached(tag: "shared")
-            XCTAssertTrue(tagged === newestLive)
-            tagged.increment()
+            newestLive.increment()
             XCTAssertEqual(updates, 1)
+            oldestLive.increment()
+            XCTAssertEqual(updates, 1)
+            // One refresh follows any number of listeners, but only one of them can
+            // be cancelled.
+            reader.dispose()
+            XCTAssertFalse(newestLive.hasListeners)
+        }
+    }
 
-            let latest: CachedLookupDisposalViewModel = try reader.watchCached()
-            XCTAssertTrue(latest === newestLive)
-            latest.increment()
-            XCTAssertEqual(updates, 2)
+    func test_changesDuringDisposalRefreshAWatcherOnceItHasEnded() {
+        var updates = 0
+        var updatesDuringDisposal = 0
+        withDisposingNewest { reader, _, _, _ in
+            reader.refresh = { updates += 1 }
+            let found: CachedLookupDisposalViewModel = try reader.watchCached(tag: "shared")
+            found.increment()
+            found.increment()
+            updatesDuringDisposal = updates
+        } afterDisposal: { _, _, _ in
+            XCTAssertEqual(updatesDuringDisposal, 0)
+            XCTAssertEqual(updates, 1)
         }
     }
 
@@ -173,6 +193,7 @@ final class CachedLookupDisposalTests: XCTestCase {
     /// Exercise the lookup before disposal listeners evict the newest handle.
     /// Two older matches verify newest-first ordering; another tag must not leak
     /// into tagged results. All fixtures remain owned throughout the callback.
+    /// Refreshes wait until the disposal has ended, where `afterDisposal` runs.
     private func withDisposingNewest(
         _ assertion: @escaping @MainActor (
             HostedViewModelBinding,
@@ -180,6 +201,11 @@ final class CachedLookupDisposalTests: XCTestCase {
             CachedLookupDisposalViewModel,
             CachedLookupDisposalViewModel
         ) throws -> Void,
+        afterDisposal: @MainActor (
+            HostedViewModelBinding,
+            CachedLookupDisposalViewModel,
+            CachedLookupDisposalViewModel
+        ) -> Void = { _, _, _ in },
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
@@ -222,5 +248,6 @@ final class CachedLookupDisposalTests: XCTestCase {
         XCTAssertEqual(newest.onDisposeCalls, 1, file: file, line: line)
         XCTAssertFalse(newestLive.isDisposed, file: file, line: line)
         XCTAssertFalse(oldestLive.isDisposed, file: file, line: line)
+        afterDisposal(reader, newestLive, oldestLive)
     }
 }
