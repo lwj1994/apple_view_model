@@ -6,6 +6,111 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
+Aligns refresh timing, listeners, construction failures, pausing, and the usage
+lint with Flutter `view_model` 1.5.0.
+
+### Changed
+
+Check these when upgrading:
+
+- `onUpdate`, and with it `viewModelBindingDidUpdate()` of a UIKit host, runs once
+  after a synchronous propagation has been delivered, not at its first
+  notification, so it reads final values. A `UIView.animate` block around a change
+  that a listener makes has ended by then; animate in the callback instead.
+  SwiftUI views are still invalidated at once, inside `withAnimation`.
+- A change made by one binding's `onUpdate` refreshes the others again; a change
+  that a binding makes in its own `onUpdate` does not call it again. Bindings that
+  keep changing each other's state this way are cut off after about 100 rounds,
+  and an error reports the loop.
+- Binding-owned `listen`, `listenState`, and `listenStateSelect` continue on the
+  replacement after `recycle`, once the same binding resolves that type and key
+  again. They used to stop silently. Remove code that registers them again after
+  a `recycle`, or each callback runs twice. In a binding that only listens,
+  replace it with `read(spec)`, for example in `onUpdate`; nothing else resolves
+  the replacement there.
+- `addDispose` runs its block immediately when the ViewModel is already disposed.
+  It used to drop the block, which leaked resources opened by async setup that
+  finished late.
+- A ViewModel whose initializer or builder threw counts as disposed. Async work
+  that it had started could still resolve dependencies, which nothing released,
+  and register cleanup, which nothing ran. Accessing its `viewModelBinding` now
+  traps, as it does after disposal; check `isDisposed` or `Task.isCancelled`
+  after each `await`.
+- `BasePauseProvider.pause()` and `resume()` have taken effect when they return.
+  Bindings used to hear about them a moment later. They could still refresh right
+  after `pause()`, and showed the old state for a moment after `resume()`.
+- `AppPauseProvider` pauses in the background, not as soon as the app is
+  inactive. An app under a system alert keeps updating, and one with several
+  scenes no longer pauses when only one of them is deactivated.
+
+### Fixed
+
+- An initializer that throws no longer affects another ViewModel that it used. A
+  shared one could not resolve its dependencies afterwards, and a global one of
+  another type that was created meanwhile lost its `addDispose` blocks and its
+  Tasks.
+- When an initializer or builder throws, `addDispose` blocks run before the
+  dependencies are released, as they do on disposal, and `[weak self]` in them
+  still finds the ViewModel. Both used to be gone by then. A ViewModel that listens
+  to itself no longer leaks when this happens.
+- A builder can release the last other instance of its type. Resolving used to
+  fail with an error about a disposed Store.
+- An initializer can change a ViewModel that a binding watches, and a recycled
+  ViewModel can notify in `onUnbind`. The `onUpdate` of that binding used to run
+  too early, and trapped if it resolved the ViewModel in question. It now runs
+  afterwards. If it recycles the new ViewModel, the call that resolves it returns
+  the replacement.
+- A closed page no longer stays an owner of a ViewModel that it did not resolve
+  itself. That happened when the initializer of its own ViewModel was the first to
+  use a dependency of a global ViewModel of another type, or of an `aliveForever`
+  one without owners.
+- `watchCachesByTag` and `readCachesByTag` fail if a lifecycle hook of one result
+  releases another. They used to return an instance that could be disposed.
+- Recycling a ViewModel, or closing the bindings that own it one by one, no longer
+  takes quadratic time. With thousands of owners, such as list cells, it blocked
+  the main thread for seconds in debug builds.
+- A notification no longer takes longer the more ViewModels are alive.
+- A `ViewModelLifecycle` observer that is removed while an event is delivered no
+  longer receives it. The closure that `addLifecycle` returns removes only its own
+  registration of an observer that was added twice.
+- `hasListeners` is also true for a `StateViewModel` that has only state
+  listeners, such as those of `listenState` and `StateViewModelSelector`.
+- An object that a builder returns for two keys is disposed only once.
+- The default log and the `localizedDescription` of a `ViewModelError` contain the
+  message. They used to show only a generic text such as "The operation couldn't
+  be completed".
+- `cached-view-model` also reports a resolution inside `?:`, `??`, an `if` or
+  `switch` expression, a cast, or a closure that runs at once; an assignment
+  through `self?.child`; and the result of a single cached lookup, such as
+  `readCached`. It no longer takes a local variable that `if var`, `for`, or
+  `case` declares for the property of the same name.
+- `unmanaged-construction` accepts a builder that `?:`, `if`, or `switch` chooses,
+  the builder of a custom factory or of a function that returns a spec, a builder
+  that is the default of a parameter or that a factory stores, and a `build` method
+  in an extension of a protocol that refines `ViewModelFactory`.
+- The `alive-forever-key` fix no longer makes specs share an instance by accident.
+  It avoids every key that the sources already have, and there is no fix for a
+  spec that uses its scope, such as a parameter or a generic type, or for
+  arguments that a key cannot tell apart.
+- The `cached-view-model` fix is no longer offered where a computed property might
+  not do the same: an access could resolve another instance, as with
+  `itemSpec(UUID())` or an argument that changes, something sets the property or
+  can use it after disposal, a property wrapper needs its storage, or the type has
+  another meaning there. A property that is not `lazy`, static, or global gets its
+  value together with its object, so there is no fix for it either. With `--target`,
+  the rest of the package counts as well.
+- Fixes no longer break the build of a spec with a `tag` or of a `private(set)`
+  property, keep comments and line endings, and run until none is left. A file
+  that belongs to several targets is fixed and reported once, and a symbolic link
+  to a source stays a link.
+
+### Added
+
+- Debug builds with logging enabled warn when an unkeyed spec is called with
+  another plain value than the one its cached instance was built from.
+
 ## [0.13.1] - 2026-11-19
 
 ### Fixed

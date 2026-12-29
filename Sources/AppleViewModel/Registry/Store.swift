@@ -145,7 +145,8 @@ final class Store<Value: AnyObject> {
         _ = created.addListener { [weak self] _ in
             guard let self else { return }
             self.handles.removeValue(forKey: realKey)
-            if self.handles.isEmpty {
+            // A builder that released the last instance still adds its own one here.
+            if self.handles.isEmpty, !ConstructionTransaction.isConstructing(Value.self) {
                 self.onStoreEmpty?()
             }
         }

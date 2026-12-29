@@ -86,14 +86,33 @@ warning is advisory and can be disabled for the target.
 
 ## `cached-view-model`
 
-The result of `read`/`watch`, or a throwing variant, is saved in a stored or
-`lazy` property, a global variable, or a property assignment. After `recycle`
-or disposal, the property still points at the old, disposed generation.
+The result of `read`/`watch`, a throwing variant, or a cached lookup of one
+instance is saved in a stored or `lazy` property, a global variable, or a
+property assignment. After `recycle` or disposal, the property still points at
+the old, disposed generation. The call can also stand inside `?:`, `??`, an `if`
+or `switch` expression, a cast, or a closure that runs at once, as in
+`lazy var counter: CounterViewModel = { viewModelBinding.read(counterSpec) }()`.
 
-Auto-fix: a stored or `lazy` property initialized by `read`/`watch` becomes a
-computed property when its type is known from an annotation or the spec's
-explicit generic argument. Throwing, observed, and assigned storage needs a
-manual change.
+Auto-fix: a `lazy` property of a class, a static property, or a global variable
+that `read`/`watch` initializes becomes a computed property when its type is known
+from an annotation or the spec's explicit generic argument. There is no fix unless
+the sources show that this does the same:
+
+- Every access has to find the same instance, so the spec, its arguments, and its
+  key are constants. `itemSpec(UUID())` or an argument from a `var` is none.
+- Nothing sets the property, and it has no observer or property wrapper.
+- Nothing can use it after disposal, when it could not be resolved. That excludes
+  cleanup code, such as an `addDispose` block, `onDispose`, or `deinit`. In a
+  ViewModel, it also excludes code after an `await`, in a `Task`, or in a closure
+  that keeps `self`. The binding is disposed only in `deinit`, if at all.
+- An annotation is complete, with its generic arguments. A protocol there does not
+  let its value be changed in place.
+
+A use belongs to the property if its type fits, as far as the sources write that
+down. A use through an unknown type counts as well, so a property of an equal name
+elsewhere can prevent a fix. Change these by hand: a property that gets its value
+together with its object, a cached lookup, a throwing call, and a result that an
+assignment stores.
 
 **Bad**
 
@@ -157,7 +176,13 @@ the builder runs. A single-expression constant closure counts as a literal
 for parameterized specs.
 
 Auto-fix: adds `key: "auth"` for `authSpec`, or `{ "userCache-\($0)" }` for a
-parameterized spec.
+parameterized spec. Several arguments give
+`{ ["userCache", $0, $1] as [AnyHashable] }`. With an equal key, two specs of one
+type would share an instance, so a name that another key can already have gets a
+number, such as `auth2`. There is no fix for a spec that uses its scope, such as a
+parameter, a local variable, an instance member, or a generic type, because one key
+could not tell its values apart. The same goes for arguments of other types than
+strings, numbers, `Bool`, `UUID`, and `URL`.
 
 **Bad**
 
@@ -204,7 +229,10 @@ needed.
 
 A ViewModel type declared in the target is constructed outside a spec builder
 or a `ViewModelFactory.build`/`buildThrowing` method. No binding owns it, so it
-never gets lifecycle callbacks or automatic disposal.
+never gets lifecycle callbacks or automatic disposal. A builder can be chosen by
+`?:`, `if`, or `switch`, and can belong to a factory type of your own or to a
+function that returns a spec. It can also be the default of a parameter or a
+closure that a factory stores.
 
 **Bad**
 
@@ -242,9 +270,14 @@ final class CounterFactory: ViewModelFactory {
 swift package --allow-writing-to-package-directory apple-view-model-fix
 ```
 
-Add `--target <name>` to limit the run. In Xcode, right-click the project in the
-navigator and choose **AppleViewModelLintFix**. The plugin rewrites only what it
-can prove safe, then prints the warnings that remain.
+Add `--target <name>` to rewrite and report only that target. The rest of the
+package is still read, because it can use what a fix would change. In Xcode,
+right-click the project in the navigator and choose **AppleViewModelLintFix**. The
+plugin applies fixes until none is left, then prints the warnings that remain.
+
+Review the changes before you commit them. The sources do not show everything,
+such as another object that still uses the property while its owner goes away, or a
+binding that other code disposes under another name.
 
 ## Disabling a rule
 

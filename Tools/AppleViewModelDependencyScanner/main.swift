@@ -5,26 +5,25 @@ import Foundation
 // silently skipping a requested scan would hide a broken build integration.
 do {
     let invocation = try ScannerInvocation(arguments: Array(CommandLine.arguments.dropFirst()))
-    var sources = try invocation.sources.map { path in
-        ScannerSource(path: URL(fileURLWithPath: path).standardizedFileURL.path,
-                      text: try String(contentsOfFile: path, encoding: .utf8))
-    }
+    let read = { path in ScannerSource(path: path, text: try String(contentsOfFile: path, encoding: .utf8)) }
+    let sources = try invocation.sources.map(read)
     let configuration = try invocation.configurationPath.map {
         try JSONDecoder().decode(ViewModelLintConfiguration.self, from: Data(contentsOf: URL(fileURLWithPath: $0)))
     } ?? ViewModelLintConfiguration()
-    if invocation.fix {
-        // Write each changed file, then report what still needs a person.
-        let fixed = ViewModelLint.fix(sources, configuration: configuration)
-        for source in fixed {
-            try source.text.write(toFile: source.path, atomically: true, encoding: .utf8)
-            print("AppleViewModelLint: fixed \(source.path)")
-        }
-        let changed = Dictionary(uniqueKeysWithValues: fixed.map { ($0.path, $0) })
-        sources = sources.map { changed[$0.path] ?? $0 }
-    }
     let cycles: [DependencyCycle]
     let warnings: [ViewModelLintWarning]
-    if invocation.lint {
+    if invocation.fix {
+        // Write each changed file, then report what still needs a person.
+        let fixed = ViewModelLint.fix(sources, context: try invocation.context.map(read), configuration: configuration)
+        for source in fixed.changed {
+            // Writing to a symbolic link would replace it with a file.
+            let file = URL(fileURLWithPath: source.path).resolvingSymlinksInPath()
+            try source.text.write(to: file, atomically: true, encoding: .utf8)
+            print("AppleViewModelLint: fixed \(source.path)")
+        }
+        cycles = fixed.report.cycles
+        warnings = fixed.report.warnings
+    } else if invocation.lint {
         let report = ViewModelLint.scan(sources, configuration: configuration)
         cycles = report.cycles
         warnings = report.warnings

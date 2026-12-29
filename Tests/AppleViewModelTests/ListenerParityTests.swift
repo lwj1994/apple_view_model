@@ -182,6 +182,23 @@ final class ListenerParityTests: XCTestCase {
         XCTAssertEqual(recorder.snapshot, ["listener"])
     }
 
+    func test_stateListenerCountsAsAListener() {
+        let binding = ViewModelBinding()
+        defer { binding.dispose() }
+        let viewModel = binding.read(ViewModelSpec<ListenerParityStateViewModel> {
+            ListenerParityStateViewModel()
+        })
+        XCTAssertFalse(viewModel.hasListeners)
+
+        let cancelState = viewModel.listenState { _, _ in }
+        XCTAssertTrue(viewModel.hasListeners)
+        let cancel = viewModel.listen {}
+        cancelState()
+        XCTAssertTrue(viewModel.hasListeners)
+        cancel()
+        XCTAssertFalse(viewModel.hasListeners)
+    }
+
     func test_selectorEqualityUsesLocalThenGlobalThenEquatable() {
         ViewModel.initialize(config: ViewModelConfig(equals: { previous, current in
             guard previous is String, current is String else { return false }

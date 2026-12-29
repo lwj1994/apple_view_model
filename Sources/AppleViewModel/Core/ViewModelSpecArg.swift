@@ -85,6 +85,7 @@ public final class ViewModelSpecWithArg<T: ViewModel, A> {
     public func callAsFunction(_ a: A) -> ViewModelSpec<T> {
         let active = proxyState.activeProxy ?? self
         return ViewModelSpec<T>(
+            arguments: [a],
             key: active.keyFn?(a),
             tag: active.tagFn?(a),
             aliveForever: active.aliveForeverFn?(a) ?? false,
@@ -151,6 +152,7 @@ public final class ViewModelSpecWithArg2<T: ViewModel, A, B> {
     public func callAsFunction(_ a: A, _ b: B) -> ViewModelSpec<T> {
         let active = proxyState.activeProxy ?? self
         return ViewModelSpec<T>(
+            arguments: [a, b],
             key: active.keyFn?(a, b),
             tag: active.tagFn?(a, b),
             aliveForever: active.aliveForeverFn?(a, b) ?? false,
@@ -217,6 +219,7 @@ public final class ViewModelSpecWithArg3<T: ViewModel, A, B, C> {
     public func callAsFunction(_ a: A, _ b: B, _ c: C) -> ViewModelSpec<T> {
         let active = proxyState.activeProxy ?? self
         return ViewModelSpec<T>(
+            arguments: [a, b, c],
             key: active.keyFn?(a, b, c),
             tag: active.tagFn?(a, b, c),
             aliveForever: active.aliveForeverFn?(a, b, c) ?? false,
@@ -283,6 +286,7 @@ public final class ViewModelSpecWithArg4<T: ViewModel, A, B, C, D> {
     public func callAsFunction(_ a: A, _ b: B, _ c: C, _ d: D) -> ViewModelSpec<T> {
         let active = proxyState.activeProxy ?? self
         return ViewModelSpec<T>(
+            arguments: [a, b, c, d],
             key: active.keyFn?(a, b, c, d),
             tag: active.tagFn?(a, b, c, d),
             aliveForever: active.aliveForeverFn?(a, b, c, d) ?? false,

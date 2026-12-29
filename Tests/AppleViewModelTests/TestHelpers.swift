@@ -15,6 +15,18 @@ enum TestEnv {
     }
 }
 
+/// Collects what reaches `ViewModelConfig.onError`, which any actor can call.
+final class ErrorRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [(error: Error, type: ErrorType)] = []
+
+    func record(_ error: Error, _ type: ErrorType) {
+        lock.withLock { recorded.append((error, type)) }
+    }
+
+    var all: [(error: Error, type: ErrorType)] { lock.withLock { recorded } }
+}
+
 /// Smallest possible `ViewModel` subclass — counts lifecycle calls and
 /// increments a counter on demand.
 @MainActor

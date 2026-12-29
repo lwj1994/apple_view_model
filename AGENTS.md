@@ -24,6 +24,7 @@ Sources/AppleViewModel/
 - `Examples/CounterApp/`：可直接粘贴到 Xcode 新建工程里跑的 demo，不编入 Package。
 - `Plugins/AppleViewModelDependencyCheck/`：可选 SwiftPM/Xcode 构建插件。
 - `Plugins/AppleViewModelLint/`：循环检查 + 三条使用规范 warning；通过项目根目录 `.apple-view-model-lint.json` 的 `disabledRules` 逐条关闭。
+- `Plugins/AppleViewModelLintFix/`：命令插件，应用能自动修的规则；`--target` 只改选中的 target，包内其余源文件作为 `--context` 只用来否决修复。
 - `Tools/DependencyScannerCore/`、`Tools/AppleViewModelDependencyScanner/`：基于 SwiftSyntax 的宿主扫描器；与运行时隔离，不要求 `@MainActor`。
 - `Tests/DependencyScannerTests/`：静态扫描测试；`scripts/test-dependency-plugin.py` 验证真实下游构建。
 
@@ -38,7 +39,10 @@ Sources/AppleViewModel/
 7. **稳定 spec 的 `watch/read` 是主入口**。两者都会创建/获取、bind 并观察 handle disposal；只有 `watch` 监听 VM 自身通知。即使 spec 带 key/tag，也继续传 spec；cached API 只查询其他路径已创建的实例，是高级 escape hatch，不能与主入口并列推荐或替代 spec-based 解析。README、Skill、示例与公开 API 注释都必须保持这个优先级。
 8. **不提供原位替换实例的 `recreate` API**。需要独立新实例时使用显式新 key；若明确接受影响所有 owners，则先全局 `recycle`，再由 resolver getter 通过 `watch/read(spec)` 走正常 cache-miss 路径创建新 handle 与 dependency tree，不迁移旧对象关系。
 9. **构建期扫描只报告潜在类型循环**。插件按 target 显式启用，默认 warning，输出循环路径与每条依赖边的位置；不能替代运行时判环，不能把不同 key/binding 的类型循环当成已证实的实例循环。
-10. **使用规范扫描保持保守**。检查缓存已解析 VM、显式无 key 的 `aliveForever`、受管 builder/factory 外构造。普通参数化 spec 无 key 不报警；普通局部解析与计算属性不能当成缓存字段。旧循环插件不自动启用新规则。
+10. **使用规范扫描保持保守**。检查缓存已解析 VM、显式无 key 的 `aliveForever`、受管 builder/factory 外构造。普通参数化 spec 无 key 不报警；普通局部解析与计算属性不能当成缓存字段。旧循环插件不自动启用新规则。只看语法、拿不准时不报警；自动修复只在能确认行为不变时提供：`ConstantValues` 判断每次访问是否得到同一实例，`PropertyUses` 收集整个包里对属性的赋值、清理和释放后使用，按 `ValueTypes`/`LocalNames` 从源码读出的类型归属。类型未知时同名也算，宁可少给一个修复。
+11. **一次同步传播只刷新 root 一次，且读到最终值**。通知、`setState`、recycle 都在 `runInViewModelUpdateTransaction` 内派发：dependency binding 逐条转发，root 的 `onUpdate` 排到全部送达之后。SwiftUI host 例外：它只是请求渲染，每次通知当场 `objectWillChange.send()`（`SwiftUIViewModelBinding`），排到后面会丢掉监听器里 `withAnimation` 的动画；渲染在之后才发生，读到的仍是最终值。别的 binding 在 `onUpdate` 里再改动会让它重新排队；自己 `onUpdate` 里的改动不再回调自己；互相改动约 100 轮后截断并上报一次错误。
+12. **`listen*` 跟随 recycle 后的替换实例**。注册按 `InstanceIdentity`（类型 + key）存在 binding 上，recycle 只断开，同一 binding 再次解析该 identity 时接到新实例；`unbind`、binding dispose 和 `ViewModel.reset()` 才结束注册。
+13. **构造失败只影响正在构建的对象**。`ConstructionTransaction` 对应一次 builder 运行，只有它构建的对象登记回滚；构造中用到或顺带创建的其他 VM 不受影响。回滚顺序与正常销毁一致：取消 Task、执行 `addDispose`、再释放依赖；对象保留到 builder 结束，清理块里的 `[weak self]` 仍能拿到它。失败的 VM 视为已销毁，之后的 `addDispose` 立即执行，访问 `viewModelBinding` 会 trap。
 
 ## 所有权提交与重入
 
@@ -52,6 +56,11 @@ Sources/AppleViewModel/
 - 保持 Apple 的解绑顺序：先释放该依赖边传播的 root sources，再释放 dependency
   binding 的直接 source；显式 unbind 不请求刷新。回调重新解析后，旧操作不得再释放
   新 registration 复用的直接 source。
+- 监听与观察者列表统一用 `ListenerList`：派发时遍历 `tokens` 并逐个确认回调仍在。
+  `remove/removeAll` 返回被移除的回调，让它在独占访问结束后才释放，否则其持有对象的
+  `deinit` 再移除监听会触发独占访问冲突。binding 上的 `subscriptions` 同理；优化编译会
+  提前释放局部数组和字典，这类冲突可能只在优化编译下出现，改动后再跑一遍
+  `swift test -c release -Xswiftc -enable-testing -Xswiftc -DDEBUG --no-parallel --skip FailFastCoverageTests`。
 - tag batch 先预检全部依赖边；失败只回滚本批新 registration。owner 列表从 source
   ledger 的加入顺序派生，通知使用 revision 阻止旧快照在重入后继续派发。
 
@@ -92,7 +101,7 @@ SwiftPM 靠 git tag 做版本分发，没有中心化仓库。每次发版：
 4. 打 tag 并推送：
 
    ```bash
-   git tag 0.1.1                   # 语义化版本：破坏性改 → major；新增 → minor；修复 → patch
+   git tag -a 0.1.1 -m "Release 0.1.1"  # 语义化版本：破坏性改 → major；新增 → minor；修复 → patch
    git push origin main            # 先推代码
    git push origin 0.1.1           # 再推 tag
    ```
@@ -110,8 +119,8 @@ SwiftPM 靠 git tag 做版本分发，没有中心化仓库。每次发版：
 ## 碰到什么改什么
 
 - **加新的生命周期钩子**：同时改 `InstanceLifeCycle`（协议）、`ViewModel`（默认实现调 `ViewModelLifecycle`）、`InstanceHandle`（调用点）。
-- **加新 PauseProvider**：继承 `BasePauseProvider`，在 `init` 订阅你关心的事件并在事件回调里调 `pause()` / `resume()`。
-- **加新 SwiftUI 积木**：看 `WatchViewModel.swift` 的实现套路——包一个 `ObservableObject` host 持有 `HostedViewModelBinding`，refresh 闭包调 `objectWillChange.send()`。
+- **加新 PauseProvider**：继承 `BasePauseProvider`，在 `init` 订阅你关心的事件并在事件回调里调 `pause()` / `resume()`，两者返回前已对 binding 生效。事件回调里不要再包一层 `Task`，否则会晚一拍。
+- **加新 SwiftUI 积木**：看 `WatchViewModel.swift` 的实现套路——包一个 `ObservableObject` host 持有 `SwiftUIViewModelBinding`，refresh 闭包调 `objectWillChange.send()`。
 
 ## 常见坑
 

@@ -25,3 +25,13 @@ open class HostedViewModelBinding: ViewModelBinding {
         refresh()
     }
 }
+
+/// The binding of a SwiftUI host, whose `refresh` only asks for a render.
+///
+/// The render comes later and reads final values in any case. The host has to ask
+/// for it while the change is delivered, because SwiftUI animates what it is asked
+/// for inside `withAnimation`, and that can surround a change that a listener makes.
+@MainActor
+final class SwiftUIViewModelBinding: HostedViewModelBinding {
+    override var updatesImmediately: Bool { true }
+}

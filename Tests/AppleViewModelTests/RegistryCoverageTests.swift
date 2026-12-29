@@ -122,7 +122,7 @@ final class RegistryCoverageTests: XCTestCase {
         XCTAssertNil(InstanceManager.shared.maybeGet(CounterViewModel.self))
     }
 
-    func test_controllerRejectsDisposedBindingAndVisitsLiveViewModels() throws {
+    func test_controllerRejectsDisposedBinding() throws {
         let owner = ViewModelBinding()
         defer { owner.dispose() }
         let controller = AutoDisposeInstanceController(binding: owner, onHandleDisposing: {})
@@ -131,15 +131,11 @@ final class RegistryCoverageTests: XCTestCase {
         let vm = try controller.getInstance(CounterViewModel.self, factory: InstanceFactory(
             builder: { spec.build() }, arg: InstanceArg(key: "controller")
         ))
-        var visited: [ObjectIdentifier] = []
-        controller.performForAllInstances { visited.append(ObjectIdentifier($0)) }
-        XCTAssertEqual(visited, [ObjectIdentifier(vm)])
         controller.dispose()
         XCTAssertTrue(vm.isDisposed)
         owner.dispose()
         XCTAssertThrowsError(try controller.getInstance(CounterViewModel.self, factory: InstanceFactory()))
         XCTAssertThrowsError(try controller.getInstancesByTag(CounterViewModel.self, tag: "tag"))
-        controller.performForAllInstances { _ in XCTFail("Disposed registrations must not be visited") }
     }
 
     func test_ownerDiagnosticsHandleDuplicateSourcesCancellationAndErrors() {
@@ -215,7 +211,7 @@ final class RegistryCoverageTests: XCTestCase {
         let vm = creator.read(ViewModelSpec<CounterViewModel>(key: "attachment") { CounterViewModel() })
         consumer.installDependencyHooks(
             attaching: { _, _ in throw RegistryCoverageError.attachment },
-            attached: { _, _ in nil }, detached: { _, _ in nil }, updated: { _ in }
+            attached: { _, _ in nil }, detached: { _, _ in nil }
         )
         XCTAssertThrowsError(try consumer.maybeReadCachedThrowing(key: "attachment") as CounterViewModel?) {
             XCTAssertTrue($0 is RegistryCoverageError)
@@ -282,7 +278,7 @@ final class RegistryCoverageTests: XCTestCase {
                 consumer.dispose()
                 throw ViewModelError("Disposed during key lookup")
             },
-            attached: { _, _ in nil }, detached: { _, _ in nil }, updated: { _ in }
+            attached: { _, _ in nil }, detached: { _, _ in nil }
         )
         XCTAssertThrowsError(try consumer.readCached(key: "key", tag: "tag") as CounterViewModel) {
             XCTAssertTrue(String(describing: $0).contains("Disposed during key lookup"))

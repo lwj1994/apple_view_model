@@ -58,5 +58,5 @@ public func reportViewModelError(
         }
         return
     }
-    appleViewModelLogger.error("[\(String(describing: type), privacy: .public)] \(context, privacy: .public): \(error.localizedDescription, privacy: .public)")
+    appleViewModelLogger.error("[\(String(describing: type), privacy: .public)] \(context, privacy: .public): \(String(describing: error), privacy: .public)")
 }

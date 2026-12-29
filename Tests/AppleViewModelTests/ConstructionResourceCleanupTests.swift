@@ -46,6 +46,20 @@ private final class ConstructionResourceViewModel: ViewModel {
 }
 
 @MainActor
+private final class FailedSelfCleaningViewModel: ViewModel {
+    private(set) static weak var last: FailedSelfCleaningViewModel?
+    private let stop: () -> Void
+
+    init(stop: @escaping () -> Void) throws {
+        self.stop = stop
+        super.init()
+        Self.last = self
+        addDispose { [weak self] in self?.stop() }
+        throw ConstructionResourceError.failed
+    }
+}
+
+@MainActor
 private final class FailedResourceParentViewModel: ViewModel {
     init(
         childSpec: ViewModelSpec<ConstructionResourceViewModel>,
@@ -138,6 +152,119 @@ final class ConstructionResourceCleanupTests: XCTestCase {
         ViewModel.reset()
         XCTAssertEqual(parentCleanups, 1)
         XCTAssertEqual(childCleanups, 1)
+    }
+
+    func test_cleanupRunsWhileTheDependenciesThatItUsesStillExist() {
+        for (fails, registersFirst) in [(true, true), (true, false), (false, true), (false, false)] {
+            let binding = ViewModelBinding()
+            var child: ConstructionResourceViewModel?
+            var childWasDisposed: Bool?
+            var taskWasCancelled: Bool?
+            let spec = ViewModelSpec<CounterViewModel>(throwingBuilder: {
+                let parent = CounterViewModel()
+                var task: Task<Void, Never>?
+                let cleanUp = {
+                    childWasDisposed = child?.isDisposed
+                    taskWasCancelled = task?.isCancelled
+                }
+                if registersFirst { parent.addDispose(cleanUp) }
+                child = parent.viewModelBinding.read(
+                    ViewModelSpec<ConstructionResourceViewModel> { ConstructionResourceViewModel(onCleanup: {}) }
+                )
+                task = parent.taskScope.task { try? await Task.sleep(for: .seconds(60)) }
+                if !registersFirst { parent.addDispose(cleanUp) }
+                if fails { throw ConstructionResourceError.failed }
+                return parent
+            })
+
+            XCTAssertEqual((try? binding.readThrowing(spec)) == nil, fails)
+            binding.dispose()
+
+            let context = "fails: \(fails), registers first: \(registersFirst)"
+            XCTAssertEqual(childWasDisposed, false, context)
+            XCTAssertEqual(taskWasCancelled, true, context)
+            XCTAssertEqual(child?.isDisposed, true, context)
+        }
+    }
+
+    func test_cleanupCanUseAViewModelWhoseInitializerThrew() {
+        let binding = ViewModelBinding()
+        defer { binding.dispose() }
+        var stops = 0
+        let spec = ViewModelSpec<FailedSelfCleaningViewModel>(throwingBuilder: {
+            try FailedSelfCleaningViewModel(stop: { stops += 1 })
+        })
+
+        XCTAssertThrowsError(try binding.readThrowing(spec))
+
+        XCTAssertEqual(stops, 1)
+        XCTAssertNil(FailedSelfCleaningViewModel.last)
+    }
+
+    func test_viewModelThatListensToItselfIsReleasedAfterItsBuilderFailed() {
+        let listens: [(CounterStateViewModel) -> Void] = [
+            { viewModel in viewModel.listen { viewModel.inc() } },
+            { viewModel in viewModel.listenState { _, _ in viewModel.inc() } }
+        ]
+        for (index, listen) in listens.enumerated() {
+            for fails in [true, false] {
+                weak var released: CounterStateViewModel?
+                do {
+                    let binding = ViewModelBinding()
+                    defer { binding.dispose() }
+                    _ = try? binding.readThrowing(ViewModelSpec<CounterStateViewModel>(throwingBuilder: {
+                        let viewModel = CounterStateViewModel()
+                        released = viewModel
+                        listen(viewModel)
+                        if fails { throw ConstructionResourceError.failed }
+                        return viewModel
+                    }))
+                }
+                XCTAssertNil(released, "listen \(index), fails: \(fails)")
+            }
+        }
+    }
+
+    func test_controllerCreatedByABuilderRunsItsCleanupOnlyIfTheBuilderFails() {
+        let binding = ViewModelBinding()
+        defer { binding.dispose() }
+        for fails in [true, false] {
+            var cleanups = 0
+            var controller: AutoDisposeController?
+            let spec = ViewModelSpec<ConstructionResourceViewModel>(
+                key: AnyHashable(fails),
+                throwingBuilder: {
+                    controller = AutoDisposeController()
+                    controller?.addDispose { cleanups += 1 }
+                    if fails { throw ConstructionResourceError.failed }
+                    return ConstructionResourceViewModel(onCleanup: {})
+                }
+            )
+
+            XCTAssertEqual((try? binding.readThrowing(spec)) == nil, fails)
+
+            XCTAssertEqual(cleanups, fails ? 1 : 0)
+            controller?.dispose()
+            XCTAssertEqual(cleanups, 1)
+        }
+    }
+
+    func test_controllerCanBeUsedAgainAfterDispose() {
+        let controller = AutoDisposeController()
+        var events: [String] = []
+        controller.addDispose {
+            events.append("first")
+            controller.dispose()
+            controller.addDispose { events.append("later") }
+        }
+        controller.addDispose { events.append("second") }
+
+        controller.dispose()
+        XCTAssertEqual(events, ["first", "second"])
+
+        controller.dispose()
+        controller.dispose()
+        XCTAssertEqual(events, ["first", "second", "later"])
     }
 
     func test_rollbackAfterUntrackedDisposalDoesNotRepeatCleanup() {

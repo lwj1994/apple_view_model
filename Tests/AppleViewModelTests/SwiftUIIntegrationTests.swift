@@ -36,10 +36,54 @@ private final class SwiftUISelectorViewModel: StateViewModel<SwiftUISelectorStat
 }
 
 @MainActor
+private class PublishedValueViewModel: ViewModel {
+    @Published var value = 0
+
+    /// The new storage has a publisher of its own.
+    func replaceStorage() { _value = Published(initialValue: 0) }
+}
+
+@MainActor
+private final class DerivedPublishedValueViewModel: PublishedValueViewModel {}
+
+@MainActor
 final class SwiftUIIntegrationTests: XCTestCase {
     override func setUp() {
         super.setUp()
         TestEnv.reset()
+    }
+
+    func test_notificationsAndPublishedPropertiesShareOnePublisher() {
+        let binding = ViewModelBinding()
+        defer { binding.dispose() }
+        let viewModel = binding.read(ViewModelSpec<PublishedValueViewModel> { PublishedValueViewModel() })
+        // The first notification can come before anything subscribes.
+        viewModel.notifyListeners()
+        var changes = 0
+        let subscription = viewModel.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        viewModel.notifyListeners()
+        viewModel.value = 1
+        viewModel.notifyListeners()
+
+        XCTAssertEqual(changes, 3)
+    }
+
+    func test_notificationsFollowPublishedPropertiesToAnotherPublisher() {
+        let binding = ViewModelBinding()
+        defer { binding.dispose() }
+        let viewModel = binding.read(ViewModelSpec<DerivedPublishedValueViewModel> { DerivedPublishedValueViewModel() })
+        viewModel.notifyListeners()
+        viewModel.replaceStorage()
+        var changes = 0
+        let subscription = viewModel.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        viewModel.notifyListeners()
+        viewModel.value = 1
+
+        XCTAssertEqual(changes, 2)
     }
 
     func test_viewModelHostReResolvesAfterRecycleInWatchAndReadModes() {

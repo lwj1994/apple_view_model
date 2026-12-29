@@ -5,12 +5,12 @@ import ObjectiveC
 /// Conformed-to by object hosts that want to be notified when any watched
 /// ViewModel emits a change.
 ///
-/// The callback is a refresh request, not the final value. Inside one
-/// synchronous propagation transaction only the first notification reaches a
-/// root binding; later changes in the same transaction (a derived ViewModel
-/// reacting through `listen`, for example) are coalesced into that call. Defer
-/// the actual read with `setNeedsLayout()` / `setNeedsDisplay()` rather than
-/// rendering synchronously inside the callback.
+/// One synchronous propagation calls it once, after every ViewModel has settled
+/// (a derived one that reacts through `listen`, for example), so it reads final
+/// values. A `UIView.animate` block around a change that a listener makes has ended
+/// by then, so animate here instead. Several propagations can still happen before
+/// the next frame. Render once for all of them with `setNeedsLayout()` /
+/// `setNeedsDisplay()`.
 ///
 /// Typical UIKit use:
 /// ```swift

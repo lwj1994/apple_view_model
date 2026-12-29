@@ -189,7 +189,20 @@ final class ParentDependencyBindingTests: XCTestCase {
         XCTAssertEqual(owner.updates, 1, "watch still forwards independently of business listeners")
     }
 
-    func test_explicitListenerIsNotMigratedAfterChildRecycle() {
+    func test_watchingAChildAgainForwardsEachChangeOnce() {
+        let owner = ViewModelBinding()
+        defer { owner.dispose() }
+        let parent = owner.read(pdParentSpec)
+        var notifications = 0
+        parent.listen { notifications += 1 }
+
+        let children = (0..<3).map { _ in parent.watchedChild }
+        children[0].emit()
+
+        XCTAssertEqual(notifications, 1)
+    }
+
+    func test_explicitListenerFollowsTheChildThatReplacesARecycledOne() {
         let owner = ViewModelBinding()
         defer { owner.dispose() }
         let parent = owner.read(pdParentSpec)
@@ -202,10 +215,8 @@ final class ParentDependencyBindingTests: XCTestCase {
         let replacement = parent.child
         XCTAssertFalse(replacement === child)
         replacement.emit()
-        XCTAssertEqual(parent.listenCallbacks, 1)
-
-        parent.listenToChild()
-        replacement.emit()
+        XCTAssertEqual(parent.listenCallbacks, 2)
+        child.emit()
         XCTAssertEqual(parent.listenCallbacks, 2)
     }
 
@@ -224,6 +235,23 @@ final class ParentDependencyBindingTests: XCTestCase {
         XCTAssertFalse(child.isDisposed)
         child.emit()
         XCTAssertEqual(calls, 1)
+    }
+
+    func test_onDisposeCanUseADependencyBeforeSuper() {
+        let owner = ViewModelBinding()
+        defer { owner.dispose() }
+        let recycled = owner.read(pdFlushingParentSpec)
+        let child = recycled.child
+        owner.recycle(recycled)
+        XCTAssertTrue(recycled.childInOnDispose === child)
+        XCTAssertEqual(recycled.childWasAlive, true)
+        XCTAssertTrue(child.isDisposed)
+
+        // Also one that nothing has used before.
+        let released = owner.read(pdFlushingParentSpec)
+        owner.unbind(released)
+        XCTAssertEqual(released.childWasAlive, true)
+        XCTAssertEqual(released.childInOnDispose?.isDisposed, true)
     }
 
     func test_dependencyPauseResumesWithOneForwardedRefresh() async {
@@ -341,6 +369,23 @@ private final class PDParentViewModel: ViewModel {
         }
     }
 }
+
+/// Uses its dependency for cleanup.
+@MainActor
+private final class PDFlushingParent: ViewModel {
+    private(set) var childInOnDispose: PDChildViewModel?
+    private(set) var childWasAlive: Bool?
+
+    var child: PDChildViewModel { viewModelBinding.read(pdChildSpec) }
+
+    override func onDispose(_ arg: InstanceArg) {
+        childInOnDispose = child
+        childWasAlive = !child.isDisposed
+        super.onDispose(arg)
+    }
+}
+
+@MainActor private let pdFlushingParentSpec = ViewModelSpec<PDFlushingParent> { PDFlushingParent() }
 
 @MainActor private let pdParentSpec = ViewModelSpec<PDParentViewModel>(
     key: "parent-shared-parent"

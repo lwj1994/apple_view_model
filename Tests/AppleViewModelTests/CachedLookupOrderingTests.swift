@@ -67,8 +67,8 @@ final class CachedLookupOrderingTests: XCTestCase {
         #if DEBUG
         ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true))
         var warnings: [String] = []
-        InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
-        defer { InstanceManager.shared.debugTagLookupWarningHandler = { viewModelLog($0) } }
+        InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
+        defer { InstanceManager.shared.debugWarningHandler = { viewModelLog($0) } }
         #endif
         let olderSpec = spec(key: "older")
         let newerSpec = spec(key: "newer")
@@ -174,8 +174,8 @@ final class CachedLookupOrderingTests: XCTestCase {
         #if DEBUG
         ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true))
         var warnings: [String] = []
-        InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
-        defer { InstanceManager.shared.debugTagLookupWarningHandler = { viewModelLog($0) } }
+        InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
+        defer { InstanceManager.shared.debugWarningHandler = { viewModelLog($0) } }
         #endif
         let older = binding.read(spec(key: "older", tag: "shared"))
         let newer = binding.read(spec(key: "newer", tag: "shared"))
@@ -203,8 +203,8 @@ final class CachedLookupOrderingTests: XCTestCase {
     func test_onlyAmbiguousSingleTagLookupsWarnAndShareDeduplicationAcrossAPIs() throws {
         ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true))
         var warnings: [String] = []
-        InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
-        defer { InstanceManager.shared.debugTagLookupWarningHandler = { viewModelLog($0) } }
+        InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
+        defer { InstanceManager.shared.debugWarningHandler = { viewModelLog($0) } }
         let binding = ViewModelBinding()
         defer { binding.dispose() }
         let olderSpec = spec(key: "older", tag: "shared")
@@ -243,8 +243,8 @@ final class CachedLookupOrderingTests: XCTestCase {
     func test_referenceTagsMatchByEqualityButWarnByObjectIdentityWithoutHashing() throws {
         ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true))
         var warnings: [String] = []
-        InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
-        defer { InstanceManager.shared.debugTagLookupWarningHandler = { viewModelLog($0) } }
+        InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
+        defer { InstanceManager.shared.debugWarningHandler = { viewModelLog($0) } }
         let binding = ViewModelBinding()
         defer { binding.dispose() }
         let probe = LookupTagHashProbe()
@@ -273,8 +273,8 @@ final class CachedLookupOrderingTests: XCTestCase {
     func test_valueTagsDeduplicateByEqualityWithoutHashingAndRemainScopedByType() throws {
         ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true))
         var warnings: [String] = []
-        InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
-        defer { InstanceManager.shared.debugTagLookupWarningHandler = { viewModelLog($0) } }
+        InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
+        defer { InstanceManager.shared.debugWarningHandler = { viewModelLog($0) } }
         let binding = ViewModelBinding()
         defer { binding.dispose() }
         let probe = LookupTagHashProbe()
@@ -301,8 +301,8 @@ final class CachedLookupOrderingTests: XCTestCase {
 
     func test_loggingDisabledDoesNotConsumeLaterTagWarning() throws {
         var warnings: [String] = []
-        InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
-        defer { InstanceManager.shared.debugTagLookupWarningHandler = { viewModelLog($0) } }
+        InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
+        defer { InstanceManager.shared.debugWarningHandler = { viewModelLog($0) } }
         let binding = ViewModelBinding()
         defer { binding.dispose() }
         _ = binding.read(spec(key: "older", tag: "shared"))
@@ -319,7 +319,7 @@ final class CachedLookupOrderingTests: XCTestCase {
         var warnings: [String] = []
         for iteration in 1...2 {
             ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true))
-            InstanceManager.shared.debugTagLookupWarningHandler = { warnings.append($0) }
+            InstanceManager.shared.debugWarningHandler = { warnings.append($0) }
             let binding = ViewModelBinding()
             defer { binding.dispose() }
             _ = binding.read(spec(key: "older", tag: "shared"))

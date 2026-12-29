@@ -97,15 +97,17 @@ public enum DependencyScanner {
     }
 }
 
-struct ParsedFile {
-    let path: String
+final class ParsedFile {
+    let source: ScannerSource
     let tree: SourceFileSyntax
     let locations: SourceLocationConverter
+    private(set) lazy var declarations = Declarations(of: tree, in: path)
+    var path: String { source.path }
 
     init(_ source: ScannerSource) {
-        path = source.path
+        self.source = source
         tree = Parser.parse(source: source.text)
-        locations = SourceLocationConverter(fileName: path, tree: tree)
+        locations = SourceLocationConverter(fileName: source.path, tree: tree)
     }
 
     func location(_ node: some SyntaxProtocol) -> DependencyLocation {
@@ -115,10 +117,13 @@ struct ParsedFile {
 }
 
 struct TypeDeclaration {
+    enum Kind { case actor, `class`, `enum`, `protocol`, `struct` }
+
     let name: String
     let file: String
+    let kind: Kind
+    let isGeneric: Bool
     var bases: [String]
-    var isClass = true
     var id: String { file + "#" + name }
 }
 
@@ -128,13 +133,35 @@ struct SpecTarget {
     let file: String
 }
 
-struct SpecDeclaration {
+struct PropertyDeclaration {
     let name: String
+    /// The type that it belongs to, which is empty for a global one.
+    let scope: String
     let file: String
+    /// What it specifies, if it is a spec.
     let target: SpecTarget?
     let type: TypeSyntax?
     let initializer: ExprSyntax?
     let isStored: Bool
+    let declaration: VariableDeclSyntax
+    /// What a computed property returns, if nothing else happens in its getter.
+    let getter: ExprSyntax?
+
+    var isConstant: Bool { declaration.bindingSpecifier.tokenKind == .keyword(.let) }
+    var isStatic: Bool { has("static") || has("class") }
+    var isPrivate: Bool { has("private") || has("fileprivate") }
+
+    /// `private(set)` is not `private`.
+    func has(_ modifier: String) -> Bool { declaration.modifiers.contains { $0.name.text == modifier && $0.detail == nil } }
+}
+
+struct FunctionDeclaration {
+    let name: String
+    let scope: String
+    let file: String
+    let result: String?
+    /// Whether a subclass can have another one of a `class func`.
+    let isClassMember: Bool
 }
 
 private struct GraphEdge {
@@ -144,19 +171,38 @@ private struct GraphEdge {
 }
 
 final class DeclarationIndex {
-    var types: [String: [TypeDeclaration]] = [:]
-    var specs: [String: [SpecDeclaration]] = [:]
-    var viewModels: Set<String> = []
-    var factories: Set<String> = []
+    private(set) var types: [String: [TypeDeclaration]] = [:]
+    private(set) var properties: [String: [PropertyDeclaration]] = [:]
+    private(set) var functions: [String: [FunctionDeclaration]] = [:]
+    private(set) var viewModels: Set<String> = []
+    private(set) var factories: Set<String> = []
+    /// The cases of each enum.
+    private(set) var cases: [String: Set<String>] = [:]
+    /// Types and protocols with a member that changes a value of them.
+    private(set) var mutable: Set<String> = []
+    /// Names that need not stand for one type everywhere: generic parameters,
+    /// associated types and type aliases.
+    private(set) var placeholders: Set<String> = []
+    private let target: Set<String>
+    private var lineages: [String: [String]] = [:]
+    private lazy var descendants: [String: [String]] = types.keys.reduce(into: [:]) { descendants, type in
+        for ancestor in lineage(of: type).dropFirst() { descendants[ancestor, default: []].append(type) }
+    }
 
-    init(files: [ParsedFile]) {
+    /// `others` are files of other targets. What `files` declare hides an equal name there.
+    init(files: [ParsedFile], others: [ParsedFile] = []) {
+        target = Set(files.map(\.path))
         var extensions: [(name: String, file: String, bases: [String])] = []
-        for file in files {
-            let visitor = DeclarationVisitor(file: file)
-            visitor.walk(file.tree)
-            for type in visitor.types { types[type.name, default: []].append(type) }
-            for spec in visitor.specs { specs[spec.name, default: []].append(spec) }
-            extensions.append(contentsOf: visitor.extensions)
+        for declarations in (files + others).map(\.declarations) {
+            for type in declarations.types { types[type.name, default: []].append(type) }
+            for property in declarations.properties {
+                properties[qualified(property.scope, property.name), default: []].append(property)
+            }
+            for function in declarations.functions { functions[function.name, default: []].append(function) }
+            cases.merge(declarations.cases) { $0.union($1) }
+            mutable.formUnion(declarations.mutable)
+            placeholders.formUnion(declarations.placeholders)
+            extensions += declarations.extensions
         }
         for ext in extensions {
             guard let type = resolveType(ext.name, scope: "", file: ext.file),
@@ -168,80 +214,198 @@ final class DeclarationIndex {
         while changed {
             changed = false
             for type in types.values.flatMap({ $0 }) {
-                let isVM = type.isClass && type.bases.contains { base in
+                let isVM = type.kind == .class && type.bases.contains { base in
                     if ["ViewModel", "StateViewModel", "AppleViewModel.ViewModel", "AppleViewModel.StateViewModel"]
                         .contains(base) { return true }
                     return resolveType(base, scope: parentScope(type.name), file: type.file)
                         .map { viewModels.contains($0.id) } ?? false
                 }
                 if isVM, viewModels.insert(type.id).inserted { changed = true }
-                let isFactory = type.bases.contains { base in
-                    if ["ViewModelFactory", "AppleViewModel.ViewModelFactory"].contains(base) { return true }
-                    return resolveType(base, scope: parentScope(type.name), file: type.file)
-                        .map { factories.contains($0.id) } ?? false
-                }
+                let isFactory = type.bases.contains { isFactoryName($0, scope: parentScope(type.name), file: type.file) }
                 if isFactory, factories.insert(type.id).inserted { changed = true }
             }
         }
     }
 
+    /// Whether `name` is a type that a binding resolves: a spec or a factory.
+    func isFactoryName(_ name: String, scope: String, file: String) -> Bool {
+        if let type = resolveType(name, scope: scope, file: file) { return factories.contains(type.id) }
+        // In an extension of a spec.
+        let name = name == "Self" ? scope : name
+        return isSpec(name) || ["ViewModelFactory", "AppleViewModel.ViewModelFactory"].contains(name)
+    }
+
+    /// Whether each function called `name` returns a spec or a factory.
+    func makesFactory(_ name: String) -> Bool {
+        functions[name]?.allSatisfy { function in
+            function.result.map { isFactoryName($0, scope: function.scope, file: function.file) } == true
+        } == true
+    }
+
     func resolveType(_ name: String, scope: String, file: String) -> TypeDeclaration? {
-        for candidate in candidates(name, scope: scope) {
-            guard let matches = types[candidate] else { continue }
-            let local = matches.filter { $0.file == file }
-            if local.count == 1 { return local[0] }
-            return matches.count == 1 ? matches[0] : nil
-        }
-        return nil
+        candidates(name, scope: scope).lazy.compactMap { self.types[$0] }.first.flatMap { only($0, \.file, file) }
     }
 
     func resolveSpec(_ name: String, scope: String, file: String) -> SpecTarget? {
         resolveValue(name, scope: scope, file: file)?.target
     }
 
-    func resolveValue(_ name: String, scope: String, file: String) -> SpecDeclaration? {
-        for candidate in candidates(name, scope: scope) {
-            guard let matches = specs[candidate] else { continue }
-            let local = matches.filter { $0.file == file }
-            if local.count == 1 { return local[0] }
-            return matches.count == 1 ? matches[0] : nil
+    func resolveValue(_ name: String, scope: String, file: String) -> PropertyDeclaration? {
+        candidates(name, scope: scope).lazy.compactMap { self.properties[unescaped($0)] }.first.flatMap { only($0, \.file, file) }
+    }
+
+    /// The declaration in `file` or else the only one, first of the target and then of all.
+    private func only<Declaration>(_ matches: [Declaration], _ path: KeyPath<Declaration, String>, _ file: String) -> Declaration? {
+        for isNear in [{ $0 == file }, target.contains, { _ in true }] as [(String) -> Bool] {
+            let near = matches.filter { isNear($0[keyPath: path]) }
+            if near.count == 1 { return near[0] }
         }
         return nil
     }
+
+    // MARK: - Inheritance
+
+    /// `type`, and after it the types and protocols of the sources that it inherits from.
+    func lineage(of type: String) -> [String] {
+        if let known = lineages[type] { return known }
+        var result = [type]
+        var next = 0
+        while next < result.count {
+            let scope = parentScope(result[next])
+            for base in (types[result[next]] ?? []).flatMap(\.bases) {
+                guard let found = typeName(base, in: scope), !result.contains(found) else { continue }
+                result.append(found)
+            }
+            next += 1
+        }
+        lineages[type] = result
+        return result
+    }
+
+    /// `type` and all others that an object of it can have.
+    func family(of type: String) -> [String] { lineage(of: type) + (descendants[type] ?? []) }
+
+    /// The full name of the type that the sources declare as `name`, as seen from `scope`.
+    func typeName(_ name: String, in scope: String) -> String? {
+        candidates(name, scope: scope).first { types[$0] != nil }
+    }
+
+    /// Whether `type` is a ViewModel, or inherits from what another module may declare as one.
+    func canBeViewModel(_ type: String) -> Bool { inherits(type) { $0.hasSuffix("ViewModel") } }
+
+    /// Whether only a class can adopt the protocol `type`.
+    func isClassBound(_ type: String) -> Bool { inherits(type) { $0 == "AnyObject" || $0.hasSuffix("ViewModel") } }
+
+    private func inherits(_ type: String, _ isBase: (String) -> Bool) -> Bool {
+        lineage(of: type).contains { types[$0]?.contains { $0.bases.contains(where: isBase) } == true }
+    }
+
+    /// The type that has the property `name` for code in `scope`: the one around it,
+    /// or one that this inherits from. A name that none has is a global one.
+    func owner(of name: String, in scope: String) -> String {
+        var scope = scope
+        while !scope.isEmpty {
+            if let owner = lineage(of: scope).first(where: { properties[qualified($0, name)] != nil }) { return owner }
+            scope = parentScope(scope)
+        }
+        return ""
+    }
+
+    func property(_ name: String, in scope: String, file: String) -> PropertyDeclaration? {
+        properties[qualified(owner(of: name, in: scope), name)].flatMap { only($0, \.file, file) }
+    }
+
+    func member(_ name: String, of type: String, file: String) -> PropertyDeclaration? {
+        guard !type.isEmpty else { return nil }
+        return lineage(of: type).lazy.compactMap { self.properties[qualified($0, name)] }.first.flatMap { only($0, \.file, file) }
+    }
+
+    /// Whether the sources declare the first name of `path`, as seen from `scope`.
+    func declares(_ path: String, in scope: String) -> Bool {
+        let name = unescaped(String(path.prefix { $0 != "." }))
+        return ["self", "Self"].contains(name) || typeName(name, in: scope) != nil
+            || properties[qualified(owner(of: name, in: scope), name)] != nil
+    }
+
+    /// Whether code in `scope` can belong to several types that differ in their
+    /// members: those that adopt a protocol, and a generic one with other arguments.
+    func isShared(_ scope: String) -> Bool {
+        !scope.isEmpty && (types[scope]?.contains { $0.kind == .protocol || $0.isGeneric } != false || isShared(parentScope(scope)))
+    }
+
+    func isOverridden(_ property: PropertyDeclaration) -> Bool {
+        (descendants[property.scope] ?? []).contains { properties[qualified($0, property.name)] != nil }
+    }
 }
 
-private final class DeclarationVisitor: SyntaxVisitor {
-    let file: ParsedFile
-    var types: [TypeDeclaration] = []
-    var specs: [SpecDeclaration] = []
-    var extensions: [(name: String, file: String, bases: [String])] = []
+/// What a file declares, without anything inside functions.
+final class Declarations: SyntaxVisitor {
+    private let file: String
+    private(set) var types: [TypeDeclaration] = []
+    private(set) var properties: [PropertyDeclaration] = []
+    private(set) var functions: [FunctionDeclaration] = []
+    private(set) var extensions: [(name: String, file: String, bases: [String])] = []
+    private(set) var cases: [String: Set<String>] = [:]
+    private(set) var mutable: Set<String> = []
+    private(set) var placeholders: Set<String> = []
 
-    init(file: ParsedFile) {
+    init(of tree: SourceFileSyntax, in file: String) {
         self.file = file
         super.init(viewMode: .sourceAccurate)
+        walk(tree)
+    }
+
+    override func visit(_ node: ActorDeclSyntax) -> SyntaxVisitorContinueKind {
+        add(node, node.name, .actor, node.genericParameterClause)
     }
 
     override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+        add(node, node.name, .class, node.genericParameterClause)
+    }
+
+    override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind {
+        add(node, node.name, .enum, node.genericParameterClause)
+    }
+
+    override func visit(_ node: ProtocolDeclSyntax) -> SyntaxVisitorContinueKind { add(node, node.name, .protocol, nil) }
+
+    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+        add(node, node.name, .struct, node.genericParameterClause)
+    }
+
+    private func add(_ node: some DeclGroupSyntax, _ name: TokenSyntax, _ kind: TypeDeclaration.Kind,
+                     _ generics: GenericParameterClauseSyntax?) -> SyntaxVisitorContinueKind {
         guard !isLocal(node) else { return .skipChildren }
         types.append(TypeDeclaration(
-            name: qualified(scope(of: node), node.name.text), file: file.path,
+            name: qualified(scope(of: node), name.text), file: file, kind: kind, isGeneric: generics != nil,
             bases: node.inheritanceClause?.inheritedTypes.compactMap { typeName($0.type) } ?? []
         ))
         return .visitChildren
     }
 
-    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
-        guard !isLocal(node) else { return .skipChildren }
-        types.append(TypeDeclaration(
-            name: qualified(scope(of: node), node.name.text), file: file.path,
-            bases: node.inheritanceClause?.inheritedTypes.compactMap { typeName($0.type) } ?? [], isClass: false
-        ))
+    override func visit(_ node: EnumCaseDeclSyntax) -> SyntaxVisitorContinueKind {
+        cases[scope(of: node), default: []].formUnion(node.elements.map { unescaped($0.name.text) })
+        return .visitChildren
+    }
+
+    override func visit(_ node: GenericParameterSyntax) -> SyntaxVisitorContinueKind {
+        placeholders.insert(node.name.text)
+        return .visitChildren
+    }
+
+    override func visit(_ node: AssociatedTypeDeclSyntax) -> SyntaxVisitorContinueKind {
+        placeholders.insert(node.name.text)
+        return .visitChildren
+    }
+
+    override func visit(_ node: TypeAliasDeclSyntax) -> SyntaxVisitorContinueKind {
+        placeholders.insert(node.name.text)
         return .visitChildren
     }
 
     override func visit(_ node: ExtensionDeclSyntax) -> SyntaxVisitorContinueKind {
         if let name = typeName(node.extendedType), let inheritance = node.inheritanceClause {
-            extensions.append((name, file.path, inheritance.inheritedTypes.compactMap { typeName($0.type) }))
+            extensions.append((name, file, inheritance.inheritedTypes.compactMap { typeName($0.type) }))
         }
         return .visitChildren
     }
@@ -253,13 +417,27 @@ private final class DeclarationVisitor: SyntaxVisitor {
             guard let name = binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text else { continue }
             let target = binding.typeAnnotation.flatMap { specType($0.type) }
                 ?? binding.initializer.flatMap { specConstruction($0.value) }
-            specs.append(SpecDeclaration(
-                name: qualified(context, name), file: file.path,
-                target: target.map { SpecTarget(name: $0, scope: context, file: file.path) },
+            properties.append(PropertyDeclaration(
+                name: unescaped(name), scope: context, file: file,
+                target: target.map { SpecTarget(name: $0, scope: context, file: file) },
                 type: binding.typeAnnotation?.type, initializer: binding.initializer?.value,
-                isStored: isStoredProperty(binding)
+                isStored: isStoredProperty(binding), declaration: node,
+                getter: binding.accessorBlock.flatMap(returnedExpression)
             ))
         }
+        return .visitChildren
+    }
+
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind {
+        functions.append(FunctionDeclaration(name: node.name.text, scope: scope(of: node), file: file,
+                                             result: node.signature.returnClause.flatMap { nominalTypeName($0.type) },
+                                             isClassMember: node.modifiers.contains { $0.name.text == "class" }))
+        if node.modifiers.contains(where: { $0.name.text == "mutating" }) { mutable.insert(scope(of: node)) }
+        return .visitChildren
+    }
+
+    override func visit(_ node: AccessorDeclSyntax) -> SyntaxVisitorContinueKind {
+        if node.accessorSpecifier.text == "set" { mutable.insert(scope(of: node)) }
         return .visitChildren
     }
 }
@@ -371,7 +549,7 @@ private func specType(_ type: TypeSyntax) -> String? {
     return arguments?.arguments.first.flatMap { typeName($0.argument) }
 }
 
-private func specConstruction(_ expression: ExprSyntax) -> String? {
+func specConstruction(_ expression: ExprSyntax) -> String? {
     guard let call = expression.as(FunctionCallExprSyntax.self) else { return nil }
     var callee = call.calledExpression
     if let member = callee.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "init",
@@ -393,9 +571,9 @@ private func specConstruction(_ expression: ExprSyntax) -> String? {
     } else {
         builder = call.trailingClosure
     }
-    guard let builder, builder.statements.count == 1, let statement = builder.statements.first else { return nil }
-    let value = statement.item.as(ExprSyntax.self) ?? statement.item.as(ReturnStmtSyntax.self)?.expression
-    guard let constructor = value?.as(FunctionCallExprSyntax.self) else { return nil }
+    guard let constructor = builder.flatMap({ onlyExpression($0.statements) })?.as(FunctionCallExprSyntax.self) else {
+        return nil
+    }
     return expressionName(constructor.calledExpression)
 }
 
@@ -413,7 +591,36 @@ func expressionName(_ expression: ExprSyntax) -> String? {
     if let member = expression.as(MemberAccessExprSyntax.self), let base = member.base.flatMap(expressionName) {
         return qualified(base, member.declName.baseName.text)
     }
+    // `self?.child` names the same property as `self.child`.
+    if let optional = expression.as(OptionalChainingExprSyntax.self) { return expressionName(optional.expression) }
+    if let unwrapped = expression.as(ForceUnwrapExprSyntax.self) { return expressionName(unwrapped.expression) }
     return nil
+}
+
+/// The name of a type without `?`, `!`, `some`, `any` or parentheses.
+func nominalTypeName(_ type: TypeSyntax) -> String? {
+    if let optional = type.as(OptionalTypeSyntax.self) { return nominalTypeName(optional.wrappedType) }
+    if let optional = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) { return nominalTypeName(optional.wrappedType) }
+    if let opaque = type.as(SomeOrAnyTypeSyntax.self) { return nominalTypeName(opaque.constraint) }
+    // `(any P)?` cannot be written without them.
+    if let tuple = type.as(TupleTypeSyntax.self), tuple.elements.count == 1, let element = tuple.elements.first {
+        return nominalTypeName(element.type)
+    }
+    return typeName(type)
+}
+
+/// The value of a getter or closure body that is a single expression.
+func onlyExpression(_ statements: CodeBlockItemListSyntax) -> ExprSyntax? {
+    guard statements.count == 1, let item = statements.first?.item else { return nil }
+    return item.as(ExprSyntax.self) ?? item.as(ReturnStmtSyntax.self)?.expression
+}
+
+private func returnedExpression(_ block: AccessorBlockSyntax) -> ExprSyntax? {
+    switch block.accessors {
+    case .getter(let statements): return onlyExpression(statements)
+    case .accessors(let accessors):
+        return accessors.first { $0.accessorSpecifier.text == "get" }?.body.flatMap { onlyExpression($0.statements) }
+    }
 }
 
 func scope(of node: some SyntaxProtocol) -> String {
@@ -456,7 +663,7 @@ func isLocal(_ node: some SyntaxProtocol) -> Bool {
     return false
 }
 
-private func isInstanceContext(_ node: some SyntaxProtocol) -> Bool {
+func isInstanceContext(_ node: some SyntaxProtocol) -> Bool {
     var ancestor = Syntax(node).parent
     while let parent = ancestor {
         if scopeName(parent) != nil { return true }
@@ -467,11 +674,11 @@ private func isInstanceContext(_ node: some SyntaxProtocol) -> Bool {
     return false
 }
 
-private func qualified(_ scope: String, _ name: String) -> String {
+func qualified(_ scope: String, _ name: String) -> String {
     scope.isEmpty ? name : scope + "." + name
 }
 
-private func parentScope(_ scope: String) -> String {
+func parentScope(_ scope: String) -> String {
     scope.split(separator: ".").dropLast().joined(separator: ".")
 }
 

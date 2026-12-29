@@ -278,7 +278,7 @@ final class ViewModelLintTests: XCTestCase {
     }
 
     private func fixed(_ body: String) -> String? {
-        ViewModelLint.fix([ScannerSource(path: "/Feature.swift", text: body)]).first?.text
+        ViewModelLint.fix([ScannerSource(path: "/Feature.swift", text: body)]).changed.first?.text
     }
 
     func testCachedViewModelFixBecomesComputedProperty() {
@@ -318,7 +318,6 @@ final class ViewModelLintTests: XCTestCase {
         """#
         let warnings = ViewModelLint.scan([ScannerSource(path: "/Feature.swift", text: source)]).warnings
         XCTAssertEqual(warnings.map(\.rule), Array(repeating: .cachedViewModel, count: 3))
-        XCTAssertEqual(warnings.compactMap(\.fix), [])
         XCTAssertNil(fixed(source))
     }
 
@@ -341,7 +340,7 @@ final class ViewModelLintTests: XCTestCase {
             key: { "userCache-\($0)" },
             aliveForever: { _ in true }
         )
-        let pairSpec = ViewModelSpecWithArg2<Child, String, Int>(builder: { _, _ in Child() }, key: { "pair-\($0)-\($1)" }, aliveForever: { _, _ in true })
+        let pairSpec = ViewModelSpecWithArg2<Child, String, Int>(builder: { _, _ in Child() }, key: { ["pair", $0, $1] as [AnyHashable] }, aliveForever: { _, _ in true })
         """#)
     }
 
@@ -402,9 +401,10 @@ final class ViewModelLintTests: XCTestCase {
         }
         """)]
         let once = ViewModelLint.fix(sources)
-        XCTAssertEqual(once.count, 1)
-        XCTAssertEqual(ViewModelLint.scan(once).warnings, [])
-        XCTAssertTrue(ViewModelLint.fix(once).isEmpty)
+        XCTAssertEqual(once.changed.count, 1)
+        XCTAssertEqual(once.report.warnings, [])
+        XCTAssertEqual(ViewModelLint.scan(once.changed).warnings, [])
+        XCTAssertTrue(ViewModelLint.fix(once.changed).changed.isEmpty)
     }
 
     func testInvocationCompatibilityAndValidation() throws {

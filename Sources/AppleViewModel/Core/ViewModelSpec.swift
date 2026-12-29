@@ -37,6 +37,12 @@ public final class ViewModelSpec<T: ViewModel>: ViewModelFactory {
     private let _aliveForever: Bool
     private let proxyState = ViewModelSpecProxyState<ViewModelSpec<T>>()
 
+    #if DEBUG
+    /// What a parameterized spec was called with to get this one. An unkeyed
+    /// instance ignores later arguments, which a diagnostic points out.
+    private(set) var debugArguments: [Any] = []
+    #endif
+
     public init(
         key: AnyHashable? = nil,
         tag: AnyHashable? = nil,
@@ -72,6 +78,20 @@ public final class ViewModelSpec<T: ViewModel>: ViewModelFactory {
         self._key = key
         self._tag = tag
         self._aliveForever = aliveForever
+    }
+
+    /// For a parameterized spec that was called with `arguments`.
+    convenience init(
+        arguments: @autoclosure () -> [Any],
+        key: AnyHashable?,
+        tag: AnyHashable?,
+        aliveForever: Bool,
+        throwingBuilder: @escaping @MainActor () throws -> T
+    ) {
+        self.init(key: key, tag: tag, aliveForever: aliveForever, throwingBuilder: throwingBuilder)
+        #if DEBUG
+        debugArguments = arguments()
+        #endif
     }
 
     /// Install a test-time override. All factory lookups delegate to `spec` until

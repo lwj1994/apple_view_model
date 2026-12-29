@@ -14,6 +14,9 @@ public final class InstanceManager {
 
     private var stores: [ObjectIdentifier: AnyObject] = [:]
     private(set) var isResetting = false
+    /// How often the runtime has been reset. Nothing registered before a reset
+    /// continues after it.
+    private(set) var resetCount = 0
 
     #if DEBUG
     /// Reference tags retain their identity until reset, so recycled object
@@ -40,7 +43,7 @@ public final class InstanceManager {
 
     /// Internal sink for deterministic diagnostic tests. Production output uses
     /// the same logger and configuration as other framework diagnostics.
-    var debugTagLookupWarningHandler: (String) -> Void = { viewModelLog($0) }
+    var debugWarningHandler: (String) -> Void = { viewModelLog($0) }
     #endif
 
     private init() {}
@@ -171,10 +174,11 @@ public final class InstanceManager {
     public func debugReset() {
         guard !isResetting else { return }
         isResetting = true
+        resetCount += 1
         defer { isResetting = false }
         #if DEBUG
         ambiguousTagLookupWarnings.removeAll()
-        debugTagLookupWarningHandler = { viewModelLog($0) }
+        debugWarningHandler = { viewModelLog($0) }
         #endif
         let snapshot = stores
         stores.removeAll()
@@ -196,7 +200,7 @@ public final class InstanceManager {
         guard matches > 1,
               ambiguousTagLookupWarnings[ObjectIdentifier(type), default: TagLookupWarnings()]
                 .insert(tag) else { return }
-        debugTagLookupWarningHandler(
+        debugWarningHandler(
             "AppleViewModel warning: a single-result cached lookup of \(type) by tag "
                 + "\(tag) matched \(matches) instances and returned the most recently "
                 + "created one. Use readCachesByTag/watchCachesByTag for a shared "
