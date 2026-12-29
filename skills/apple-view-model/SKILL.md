@@ -219,7 +219,9 @@ intentionally independent from that ViewModel.
   do not participate. Two different unkeyed specs of the same resolved type,
   or one unkeyed arg-spec called with different arguments, resolve one instance
   within a binding; the second builder does not run. Encode distinguishing
-  arguments in an explicit key when separate instances are required.
+  arguments in an explicit key when separate instances are required. Debug builds
+  with logging enabled warn when an unkeyed arg-spec is called again with a
+  different plain value.
 - With no explicit key, one binding reuses one instance per resolved ViewModel
   type and remains isolated from other bindings.
 - Use a key for intentional cross-binding sharing or multiple instances of the
@@ -333,9 +335,12 @@ their `*Throwing` counterparts when unexpected non-`ViewModelError` failures
 must be preserved.
 
 `listen`, `listenState`, and `listenStateSelect` are binding-owned side effects.
-They resolve through `read` and are removed when the target handle or binding is
-disposed. They are never migrated to another object. Never place a `listen` call
-in a repeatedly evaluated resolver property.
+They resolve through `read` and end when the binding is disposed or unbinds the
+ViewModel. After `recycle`, they continue on the replacement once the same
+binding resolves that type and key again. A binding that only listens calls
+`read(spec)` for that, for example in `onUpdate`. Do not register them again
+after a `recycle`, or each callback runs twice. Never place a `listen` call in a
+repeatedly evaluated resolver property.
 
 ## Response pattern for implementation requests
 
@@ -398,11 +403,15 @@ final class CheckoutViewModel: ViewModel {
   the parent's lifetime, and mirrors current root owners in real time.
 - Ownership is source-aware. Direct and multiple parent paths sharing one
   visible binding id are released independently.
-- Synchronous propagation is transaction-based; each root binding refreshes at
-  most once even in a diamond graph. Dependency bindings forward every path
-  without suppressing business notifications, so parent listeners may observe
-  intermediate and final derived values. Keep business computations in explicit
-  dependency listeners rather than binding refresh callbacks.
+- One synchronous propagation refreshes each root binding once, after every
+  notification has been delivered, so `onUpdate` reads final values even in a
+  diamond graph. It runs again only if the `onUpdate` of another binding changes
+  something it watches. SwiftUI views are invalidated at once instead, so that
+  `withAnimation` works inside a listener, and render with the final values.
+  Dependency bindings forward every path without suppressing business
+  notifications, so parent listeners may observe intermediate and final derived
+  values. Keep business computations in explicit dependency listeners rather than
+  binding refresh callbacks.
 
 For example, register a business reaction to a stable child spec:
 
@@ -421,10 +430,10 @@ final class CartAuditViewModel: ViewModel {
 }
 ```
 
-The binding removes that subscription when the child handle or the parent
-scope is disposed. Explicitly recycling the child does not migrate a business
-listener to its replacement; register again through a controlled setup path
-when following a new generation is required.
+The subscription ends when the parent scope is disposed or unbinds the child.
+After an explicit `recycle` of the child, it continues on the replacement as soon
+as the parent resolves the child again, for example through a resolver property.
+Do not register it again.
 
 ## Local scope: sharing one instance across pages
 
@@ -549,7 +558,9 @@ Warnings do not fail builds. Invalid configuration or unreadable inputs do.
 
 `cached-view-model` and `alive-forever-key` have safe automatic fixes: run
 `swift package --allow-writing-to-package-directory apple-view-model-fix`, or the
-Xcode command plugin `AppleViewModelLintFix`.
+Xcode command plugin `AppleViewModelLintFix`. A fix is left out unless the sources
+show that the behavior stays the same, for example for a property that cleanup code
+uses. Review the changes; the warnings that remain need a manual change.
 
 Keep all rules enabled initially. If a project intentionally uses a flagged
 pattern, disable only the relevant rule in `.apple-view-model-lint.json` beside
@@ -592,13 +603,16 @@ it even without plugin activation.
 - There is no in-place replacement capability. Use a new explicit key for an
   independent instance. If global replacement is intentional, call `recycle`
   and let the SwiftUI wrapper or binding resolver create a new handle and
-  dependency tree on the next access; do not migrate old relationships.
+  dependency tree on the next access. Only binding-owned `listen*` callbacks
+  continue on it; do not migrate other relationships.
 - After `recycle`, access the SwiftUI wrapper or computed resolver property
   again; a separately stored reference points to the disposed generation.
 - Recursive construction, runtime dependency cycles, and invalid nested
   `aliveForever` usage fail fast through `watch/read`, or throw through
-  `watchThrowing/readThrowing`. Failed initializers and builders roll back their
-  dependency scopes, run registered `addDispose` cleanup, and cancel owned Tasks.
+  `watchThrowing/readThrowing`. Failed initializers and builders cancel owned
+  Tasks, run registered `addDispose` cleanup, and roll back their dependency
+  scopes. The failed ViewModel counts as disposed. Other ViewModels that it used
+  or created are not affected.
 - `ViewModel.reset()` force-disposes all cached generations, including retained
   instances, blocks reentrant resolution during teardown, clears configuration
   and lifecycle observers, and allows initialization again.
@@ -610,7 +624,10 @@ bind/unbind side effects. A failed tag batch rolls back only its newly acquired
 registrations; pre-existing ownership and reentrant replacements survive.
 
 Lifecycle hooks are `onCreate`, `onBind`, `onUnbind`, and `onDispose`. Register
-owned resources with `addDispose` and let the framework invoke cleanup.
+owned resources with `addDispose` and let the framework invoke cleanup. A block
+registered after disposal runs immediately, so late async setup does not leak.
+Dependencies can no longer be resolved in it; cleanup that needs one belongs in an
+`onDispose(_:)` override, before `super.onDispose(_:)`.
 
 ## State and observation
 
@@ -628,8 +645,8 @@ owned resources with `addDispose` and let the framework invoke cleanup.
 - Reentrant `setState` updates `state` immediately, but queues its event until
   the current event reaches all remaining state and general listeners. Treat
   callback arguments as the event snapshot: `vm.state` can already be newer.
-  Events drain in FIFO order within one binding-update transaction, and
-  disposal discards pending events. Root refreshes are coalesced; explicit
+  Events drain in FIFO order within one propagation, and disposal discards
+  pending events. Root bindings refresh once, after the last event; explicit
   business listeners still receive each transition.
 - Full-state equality is local initializer `equals` → global
   `ViewModelConfig.equals` → reference identity for class values; value types
@@ -648,7 +665,10 @@ owned resources with `addDispose` and let the framework invoke cleanup.
 
 - No pause provider is installed by default.
 - Add `AppPauseProvider` for application visibility or
-  `UIKitVisibilityPauseProvider` for UIKit page visibility.
+  `UIKitVisibilityPauseProvider` for UIKit page visibility. An app that is only
+  inactive, for example under a system alert, keeps updating.
+- `pause()` and `resume()` of a `BasePauseProvider` subclass have taken effect
+  when they return. `recycle` refreshes a paused binding at once.
 - Pause providers can be shared. Removing a provider detaches only that
   binding's subscription, including buffered events from the old subscription.
   Its owner calls `dispose()` when all uses are finished; a disposed provider's
@@ -667,7 +687,7 @@ owned resources with `addDispose` and let the framework invoke cleanup.
 5. Calling `vm.dispose()` instead of relying on binding disposal or explicit
    global `recycle`.
 6. Resolving any unkeyed `aliveForever` ViewModel, at root or nested scope.
-7. Registering `listen` inside a computed property.
+7. Registering `listen` inside a computed property, or again after `recycle`.
 8. Pairing selector observation with a broad `watch` subscription.
 9. Calling ViewModel, binding, lifecycle, or registry APIs away from
    `@MainActor`.
